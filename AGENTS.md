@@ -50,7 +50,7 @@ Run from the repo root.
 | Start infra | `cp .env.example .env && npm run infra:up` | ready |
 | Stop infra | `npm run infra:down` | ready |
 | Typecheck | `npm run typecheck` | ready |
-| Test | `npm test` | ready (no tests yet) |
+| Test | `npm test` | ready (needs Postgres up; uses the `<db>_test` database, reset on every run) |
 | Dev | `npm run dev` | not yet defined |
 | Migrate | `npm run migrate` | ready (needs Postgres up; applies `packages/shared/migrations/*.sql`) |
 | Lint | `npm run lint` | not yet defined (tool pending decision) |
@@ -74,6 +74,8 @@ Update this table when a command is added or changes.
 - Vitest. Test files live next to the code: `*.test.ts`.
 - Reliability behaviors MUST have tests, not only happy paths: outbox (event and outbox row commit or roll back together), retries and backoff schedule, DLQ after max attempts, idempotency, signature verification.
 - Integration tests run against the real Postgres/RabbitMQ from `infra/`, not mocks, when the behavior depends on them.
+- The test database is `TEST_DATABASE_URL`, or `DATABASE_URL` with `_test` appended. The Vitest global setup creates it, wipes the `public` schema, and applies migrations. It refuses names that do not end in `_test`.
+- Test files run one at a time (`fileParallelism: false`) because they share the database. Reset tables with `TRUNCATE` in `beforeEach`; do not rely on rolled-back transactions, since outbox behavior depends on real commits.
 - Tests are deterministic: inject clocks and random sources (jitter) instead of relying on real time.
 - Write the failing test first when the expected behavior is clear.
 
