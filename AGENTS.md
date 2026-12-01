@@ -52,7 +52,7 @@ Run from the repo root.
 | Typecheck | `npm run typecheck` | ready |
 | Test | `npm test` | ready (no tests yet) |
 | Dev | `npm run dev` | not yet defined |
-| Migrate | `npm run migrate` | not yet defined |
+| Migrate | `npm run migrate` | ready (needs Postgres up; applies `packages/shared/migrations/*.sql`) |
 | Lint | `npm run lint` | not yet defined (tool pending decision) |
 
 Update this table when a command is added or changes.
@@ -62,7 +62,8 @@ Update this table when a command is added or changes.
 - **TypeScript strict** (see `tsconfig.base.json`). No `any`; use `unknown` and narrow. No non-null `!` unless justified in a comment.
 - **ESM** with explicit `.js` extensions in relative imports (`NodeNext` resolution).
 - **Naming**: files `kebab-case.ts`; types/classes `PascalCase`; functions/variables `camelCase`; constants `UPPER_SNAKE_CASE`; SQL tables/columns `snake_case`, tables plural.
-- **SQL**: parameterized queries only (`$1, $2`), never string interpolation. Migrations are numbered, forward-only `.sql` files.
+- **SQL**: parameterized queries only (`$1, $2`), never string interpolation. Migrations are numbered, forward-only `.sql` files in `packages/shared/migrations/` (`0002_short_name.sql`). Never edit an applied migration; add a new one.
+- **Typecheck scripts**: a workspace gets a `typecheck` script once it has `.ts` files (an empty `src` makes `tsc` fail).
 - **Error handling**: validate input at the edges (HTTP, queue messages). Throw typed errors; never swallow errors silently. Distinguish retryable failures (network, 5xx, timeouts) from permanent ones (4xx, invalid payload). Workers ack only after the outcome is persisted.
 - **Logging**: structured JSON to stdout, one object per line, with a `level`, `msg`, and context ids (`tenantId`, `eventId`, `deliveryId`). Never log secrets, signing keys, or full payloads.
 - **Config**: read from environment variables in one place (`packages/shared`), validated at startup. Fail fast on missing config.
