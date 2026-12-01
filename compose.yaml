@@ -1,5 +1,5 @@
 # Local infrastructure only. Application containers come later.
-# Run from the repo root: npm run infra:up
+# Run from the repo root: npm run infra:up (or docker compose up -d). Reads .env from the root.
 name: event-dispatcher
 
 services:

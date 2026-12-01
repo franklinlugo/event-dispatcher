@@ -12,8 +12,8 @@
     "packages/*"
   ],
   "scripts": {
-    "infra:up": "docker compose -f infra/docker-compose.yml --env-file .env up -d",
-    "infra:down": "docker compose -f infra/docker-compose.yml --env-file .env down",
+    "infra:up": "docker compose up -d --wait",
+    "infra:down": "docker compose down",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "migrate": "npm run migrate -w @event-dispatcher/shared",
     "test": "vitest run",

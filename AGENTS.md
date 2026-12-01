@@ -34,7 +34,8 @@ apps/publisher/   Outbox publisher: polls the outbox table and publishes to Rabb
 apps/worker/      Delivery worker: consumes RabbitMQ, sends HTTP POST, records attempts, retries
 packages/shared/  Shared types, config loading, logging, DB/broker helpers
 docs/             Architecture notes and design decisions
-infra/            docker-compose.yml and infra config
+infra/            Infra config files (e.g. Prometheus, Grafana) as they are added
+compose.yaml      Local infrastructure (Postgres, RabbitMQ); `docker compose` finds it from the root
 ```
 
 Each app is a separate process that scales independently (few publishers, many workers).
@@ -49,6 +50,7 @@ Run from the repo root.
 | Install | `npm install` | ready |
 | Start infra | `cp .env.example .env && npm run infra:up` | ready |
 | Stop infra | `npm run infra:down` | ready |
+| DB shell | `docker compose exec postgres psql -U dispatcher -d event_dispatcher` | ready |
 | Typecheck | `npm run typecheck` | ready |
 | Test | `npm test` | ready (needs Postgres up; uses the `<db>_test` database, reset on every run) |
 | Dev | `npm run dev` | not yet defined |
@@ -73,7 +75,7 @@ Update this table when a command is added or changes.
 
 - Vitest. Test files live next to the code: `*.test.ts`.
 - Reliability behaviors MUST have tests, not only happy paths: outbox (event and outbox row commit or roll back together), retries and backoff schedule, DLQ after max attempts, idempotency, signature verification.
-- Integration tests run against the real Postgres/RabbitMQ from `infra/`, not mocks, when the behavior depends on them.
+- Integration tests run against the real Postgres/RabbitMQ from `compose.yaml`, not mocks, when the behavior depends on them.
 - The test database is `TEST_DATABASE_URL`, or `DATABASE_URL` with `_test` appended. The Vitest global setup creates it, wipes the `public` schema, and applies migrations. It refuses names that do not end in `_test`.
 - Test files run one at a time (`fileParallelism: false`) because they share the database. Reset tables with `TRUNCATE` in `beforeEach`; do not rely on rolled-back transactions, since outbox behavior depends on real commits.
 - Tests are deterministic: inject clocks and random sources (jitter) instead of relying on real time.
