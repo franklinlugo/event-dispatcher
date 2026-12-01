@@ -1,0 +1,96 @@
+# AGENTS.md
+
+Instructions for AI agents working in this repository. Read before every session.
+
+## Project overview
+
+**event-dispatcher** is a reliable webhook delivery platform (a small Svix/Hookdeck).
+Tenants register endpoints and publish events through an HTTP API. The system delivers each
+event to every subscribed endpoint over signed HTTP POST, retries failures with exponential
+backoff + jitter, sends exhausted deliveries to a dead letter queue, and records every attempt.
+
+Flow: `POST /events` → Postgres (`events` + `outbox`, same transaction) → outbox publisher →
+RabbitMQ → delivery worker → HTTP POST → retry (TTL queues + DLX) → DLQ after max attempts.
+
+The project has two equal goals: **learning** (queues, reliability, distributed systems) and
+**portfolio** (README, diagrams, tests, live demo). Work in the current phase only; see the
+roadmap in `README.md`.
+
+## Stack
+
+- Node.js >= 22, TypeScript (strict, ESM), npm workspaces
+- Express (API)
+- PostgreSQL via `pg`, plain SQL migrations (no ORM)
+- RabbitMQ via `amqplib`
+- Vitest
+- Docker Compose for local infrastructure
+- Later phases: Kafka/Redpanda, React dashboard, Prometheus/Grafana
+
+## Folder layout
+
+```
+apps/api/         HTTP API: endpoints, events, outbox write
+apps/publisher/   Outbox publisher: polls the outbox table and publishes to RabbitMQ
+apps/worker/      Delivery worker: consumes RabbitMQ, sends HTTP POST, records attempts, retries
+packages/shared/  Shared types, config loading, logging, DB/broker helpers
+docs/             Architecture notes and design decisions
+infra/            docker-compose.yml and infra config
+```
+
+Each app is a separate process that scales independently (few publishers, many workers).
+Apps may import from `packages/shared`; apps never import from each other.
+
+## Commands
+
+Run from the repo root.
+
+| Task | Command | Status |
+|------|---------|--------|
+| Install | `npm install` | ready |
+| Start infra | `cp .env.example .env && npm run infra:up` | ready |
+| Stop infra | `npm run infra:down` | ready |
+| Typecheck | `npm run typecheck` | ready |
+| Test | `npm test` | ready (no tests yet) |
+| Dev | `npm run dev` | not yet defined |
+| Migrate | `npm run migrate` | not yet defined |
+| Lint | `npm run lint` | not yet defined (tool pending decision) |
+
+Update this table when a command is added or changes.
+
+## Code conventions
+
+- **TypeScript strict** (see `tsconfig.base.json`). No `any`; use `unknown` and narrow. No non-null `!` unless justified in a comment.
+- **ESM** with explicit `.js` extensions in relative imports (`NodeNext` resolution).
+- **Naming**: files `kebab-case.ts`; types/classes `PascalCase`; functions/variables `camelCase`; constants `UPPER_SNAKE_CASE`; SQL tables/columns `snake_case`, tables plural.
+- **SQL**: parameterized queries only (`$1, $2`), never string interpolation. Migrations are numbered, forward-only `.sql` files.
+- **Error handling**: validate input at the edges (HTTP, queue messages). Throw typed errors; never swallow errors silently. Distinguish retryable failures (network, 5xx, timeouts) from permanent ones (4xx, invalid payload). Workers ack only after the outcome is persisted.
+- **Logging**: structured JSON to stdout, one object per line, with a `level`, `msg`, and context ids (`tenantId`, `eventId`, `deliveryId`). Never log secrets, signing keys, or full payloads.
+- **Config**: read from environment variables in one place (`packages/shared`), validated at startup. Fail fast on missing config.
+- Prefer simple, readable code over clever abstractions.
+
+## Testing rules
+
+- Vitest. Test files live next to the code: `*.test.ts`.
+- Reliability behaviors MUST have tests, not only happy paths: outbox (event and outbox row commit or roll back together), retries and backoff schedule, DLQ after max attempts, idempotency, signature verification.
+- Integration tests run against the real Postgres/RabbitMQ from `infra/`, not mocks, when the behavior depends on them.
+- Tests are deterministic: inject clocks and random sources (jitter) instead of relying on real time.
+- Write the failing test first when the expected behavior is clear.
+
+## Teaching mode (how to work with the owner)
+
+The owner is a senior engineer new to message queues and event-driven systems.
+
+- Before implementing a non-trivial piece, explain the concept and the trade-off in a few sentences, then implement it.
+- Name the failure scenario each pattern protects against (e.g., "crash between DB commit and publish loses the event").
+- Work in small steps. Stop and wait for confirmation before moving to the next step. Never build several phases at once.
+- If you see a better approach than the one requested, say so before implementing either.
+- Chat with the owner in Spanish. Write all code, docs, and commit messages in English.
+
+## Do not
+
+- Do not use an ORM or query builder. Plain SQL with `pg`.
+- Do not add dependencies (runtime or dev) without asking first and explaining why.
+- Do not add abstractions or layers that were not requested.
+- Do not commit secrets or `.env` files. Only `.env.example` is tracked.
+- Do not skip, delete, or weaken tests to make them pass.
+- Do not work ahead of the current phase.
