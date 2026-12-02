@@ -22,3 +22,6 @@ npm-debug.log*
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Local agent tooling
+.atl/
