@@ -1,0 +1,73 @@
+// Helpers for API integration tests: a real Express server on a random port, backed by the
+// test database, with a logger that records entries so tests can assert on them.
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import pg from "pg";
+import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
+import type { LogContext, Logger, LogLevel } from "@event-dispatcher/shared/logger";
+import { generateApiKey, hashApiKey } from "./api-key.ts";
+import { createApp } from "./app.ts";
+
+export interface LogEntry {
+  level: LogLevel;
+  msg: string;
+  context: LogContext;
+}
+
+export interface TestApi {
+  pool: pg.Pool;
+  logs: LogEntry[];
+  request(path: string, init?: { apiKey?: string; method?: string; body?: unknown }): Promise<Response>;
+  close(): Promise<void>;
+}
+
+export async function startTestApi(): Promise<TestApi> {
+  const pool = new pg.Pool({ connectionString: testDatabaseUrl() });
+  const logs: LogEntry[] = [];
+  const record =
+    (level: LogLevel) =>
+    (msg: string, context: LogContext = {}) => {
+      logs.push({ level, msg, context });
+    };
+  const logger: Logger = { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") };
+
+  const server: Server = createApp({ pool, logger }).listen(0);
+  await new Promise<void>((resolve) => server.once("listening", () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  return {
+    pool,
+    logs,
+    request(path, init = {}) {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (init.apiKey) headers["authorization"] = `Bearer ${init.apiKey}`;
+      // Strings are sent as-is so tests can send malformed JSON; anything else is serialized.
+      const body = init.body === undefined ? null : typeof init.body === "string" ? init.body : JSON.stringify(init.body);
+      return fetch(`${baseUrl}${path}`, { method: init.method ?? "GET", headers, body });
+    },
+    async close() {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await pool.end();
+    },
+  };
+}
+
+export async function resetDatabase(pool: pg.Pool): Promise<void> {
+  await pool.query(
+    "TRUNCATE tenants, endpoints, events, deliveries, delivery_attempts, outbox RESTART IDENTITY CASCADE",
+  );
+}
+
+export async function createTenant(pool: pg.Pool, name: string): Promise<{ id: string; apiKey: string }> {
+  const apiKey = generateApiKey();
+  const result = await pool.query<{ id: string }>(
+    "INSERT INTO tenants (name, api_key_hash) VALUES ($1, $2) RETURNING id",
+    [name, hashApiKey(apiKey)],
+  );
+  return { id: result.rows[0]?.id ?? "", apiKey };
+}
+
+export async function countRows(pool: pg.Pool, table: "endpoints" | "events" | "deliveries" | "outbox"): Promise<number> {
+  const result = await pool.query<{ count: string }>(`SELECT count(*) FROM ${table}`);
+  return Number(result.rows[0]?.count);
+}

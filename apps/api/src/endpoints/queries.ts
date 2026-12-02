@@ -1,9 +1,7 @@
 // SQL for the endpoints feature. Every function takes the connection as a parameter, so a
 // caller can run several of them inside one transaction (a pool client after BEGIN).
 // Every query filters by tenant_id: a tenant can only ever see its own rows.
-import type pg from "pg";
-
-export type Db = pg.Pool | pg.PoolClient;
+import type { Db } from "../db.ts";
 
 export interface Endpoint {
   id: string;
