@@ -5,7 +5,7 @@
   "description": "Reliable webhook delivery platform: outbox pattern, RabbitMQ, retries with backoff, and a dead letter queue.",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "workspaces": [
     "apps/*",
@@ -16,12 +16,14 @@
     "infra:down": "docker compose down",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "migrate": "npm run migrate -w @event-dispatcher/shared",
+    "dev:api": "npm run dev -w @event-dispatcher/api",
+    "tenant:create": "npm run tenant:create -w @event-dispatcher/api --",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "typescript": "^5.7.0",
+    "typescript": "^5.9.0",
     "vitest": "^5.1.2"
   }
 }

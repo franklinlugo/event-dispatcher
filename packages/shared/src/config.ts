@@ -1,0 +1,30 @@
+// Helpers to read and validate environment variables. Each app builds its config once at
+// startup with these, so a missing or malformed variable fails fast with a clear message.
+import { LOG_LEVELS, type LogLevel } from "./logger.ts";
+
+export function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing required environment variable ${name}`);
+  }
+  return value;
+}
+
+export function portEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error(`${name} must be a port number between 1 and 65535, got "${raw}"`);
+  }
+  return port;
+}
+
+export function logLevelEnv(name = "LOG_LEVEL"): LogLevel {
+  const raw = process.env[name] || "info";
+  const level = LOG_LEVELS.find((candidate) => candidate === raw);
+  if (!level) {
+    throw new Error(`${name} must be one of ${LOG_LEVELS.join(", ")}, got "${raw}"`);
+  }
+  return level;
+}

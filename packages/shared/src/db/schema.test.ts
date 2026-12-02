@@ -1,6 +1,6 @@
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { testDatabaseUrl } from "./test-database.js";
+import { testDatabaseUrl } from "./test-database.ts";
 
 // These tests prove the database itself rejects invalid states, even if application code has a bug.
 const client = new pg.Client({ connectionString: testDatabaseUrl() });

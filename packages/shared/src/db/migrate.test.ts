@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MIGRATIONS_DIR, runMigrations } from "./migrate.js";
-import { testDatabaseUrl } from "./test-database.js";
+import { MIGRATIONS_DIR, runMigrations } from "./migrate.ts";
+import { testDatabaseUrl } from "./test-database.ts";
 
 // Each test gets its own empty Postgres schema, so the runner starts from scratch
 // without touching the `public` schema that other test files use.

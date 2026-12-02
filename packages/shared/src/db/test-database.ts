@@ -1,7 +1,7 @@
 // Test database helpers and the Vitest global setup.
 // Integration tests use a separate database (`<dev database>_test`) so they never touch dev data.
 import pg from "pg";
-import { MIGRATIONS_DIR, runMigrations } from "./migrate.js";
+import { MIGRATIONS_DIR, runMigrations } from "./migrate.ts";
 
 export function testDatabaseUrl(): string {
   const explicit = process.env["TEST_DATABASE_URL"];
