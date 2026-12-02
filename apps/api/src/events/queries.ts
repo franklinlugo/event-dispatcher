@@ -1,6 +1,6 @@
 // SQL for the events feature. These run inside one transaction (see create-event.ts).
 import { DELIVERY_REQUESTED } from "@event-dispatcher/shared/messages";
-import type { Db } from "../db.ts";
+import type { Db } from "@event-dispatcher/shared/db/transaction";
 
 export async function insertEvent(
   db: Db,

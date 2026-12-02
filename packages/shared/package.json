@@ -7,7 +7,8 @@
     "./config": "./src/config.ts",
     "./logger": "./src/logger.ts",
     "./messages": "./src/messages.ts",
-    "./db/test-database": "./src/db/test-database.ts"
+    "./db/test-database": "./src/db/test-database.ts",
+    "./db/transaction": "./src/db/transaction.ts"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

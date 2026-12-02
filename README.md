@@ -66,7 +66,7 @@ flowchart LR
 ### Phase 1: MVP
 - [x] Register endpoints
 - [x] Publish events (event, deliveries and outbox in one transaction)
-- [ ] Transactional outbox + publisher
+- [x] Outbox publisher with publisher confirms
 - [ ] Worker delivers over HTTP
 - [ ] Retries with exponential backoff + jitter
 - [ ] Dead letter queue

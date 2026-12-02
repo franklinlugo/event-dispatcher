@@ -3,7 +3,7 @@
 // without its outbox messages (lost delivery) nor an outbox message without its event.
 // The API never talks to RabbitMQ; the publisher picks the outbox rows up after COMMIT.
 import type pg from "pg";
-import { withTransaction } from "../db.ts";
+import { withTransaction } from "@event-dispatcher/shared/db/transaction";
 import { insertDeliveries, insertEvent, insertOutboxMessages } from "./queries.ts";
 
 export interface CreatedEvent {
