@@ -1,0 +1,60 @@
+import amqp from "amqplib";
+import pg from "pg";
+import { logLevelEnv, requiredEnv } from "@event-dispatcher/shared/config";
+import { createLogger } from "@event-dispatcher/shared/logger";
+import { assertTopology, DELIVERIES_TOPOLOGY } from "@event-dispatcher/shared/topology";
+import { startConsumer } from "./consumer.ts";
+
+const config = {
+  databaseUrl: requiredEnv("DATABASE_URL"),
+  rabbitmqUrl: requiredEnv("RABBITMQ_URL"),
+  logLevel: logLevelEnv(),
+  timeoutMs: 10_000,
+  prefetch: 10,
+};
+
+const logger = createLogger(config.logLevel);
+const pool = new pg.Pool({ connectionString: config.databaseUrl });
+// An idle client can fail (e.g. Postgres restarts); without this listener the process crashes.
+pool.on("error", (error) => logger.error("idle database client error", { error: error.message }));
+
+const connection = await amqp.connect(config.rabbitmqUrl);
+const channel = await connection.createChannel();
+await assertTopology(channel, DELIVERIES_TOPOLOGY);
+
+// Crash-only: on a lost broker connection or an error we cannot handle, exit and let the process
+// supervisor restart us. Unacked messages go back to the queue, so nothing is lost.
+let shuttingDown = false;
+function exit(reason: string): void {
+  if (shuttingDown) return;
+  logger.error(`${reason}, exiting`);
+  process.exit(1);
+}
+connection.on("error", (error: Error) => logger.error("broker connection error", { error: error.message }));
+connection.on("close", () => exit("broker connection closed unexpectedly"));
+channel.on("error", (error: Error) => logger.error("broker channel error", { error: error.message }));
+channel.on("close", () => exit("broker channel closed unexpectedly"));
+
+const consumer = await startConsumer({
+  pool,
+  channel,
+  queue: DELIVERIES_TOPOLOGY.queue,
+  logger,
+  timeoutMs: config.timeoutMs,
+  prefetch: config.prefetch,
+  onFatal: () => exit("unrecoverable error while processing a delivery"),
+});
+logger.info("worker started", { queue: DELIVERIES_TOPOLOGY.queue, prefetch: config.prefetch });
+
+// On SIGTERM stop taking messages, finish the ones in progress, then close everything.
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info("shutting down", { signal });
+  await consumer.stop();
+  await connection.close();
+  await pool.end();
+  logger.info("worker stopped");
+}
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

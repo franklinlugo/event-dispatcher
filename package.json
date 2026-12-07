@@ -18,6 +18,7 @@
     "migrate": "npm run migrate -w @event-dispatcher/shared",
     "dev:api": "npm run dev -w @event-dispatcher/api",
     "dev:publisher": "npm run dev -w @event-dispatcher/publisher",
+    "dev:worker": "npm run dev -w @event-dispatcher/worker",
     "tenant:create": "npm run tenant:create -w @event-dispatcher/api --",
     "test": "vitest run",
     "test:watch": "vitest"

@@ -3,7 +3,7 @@ import pg from "pg";
 import { logLevelEnv, requiredEnv } from "@event-dispatcher/shared/config";
 import { createLogger } from "@event-dispatcher/shared/logger";
 import { runPublisher } from "./run-publisher.ts";
-import { assertTopology, DELIVERIES_TOPOLOGY } from "./topology.ts";
+import { assertTopology, DELIVERIES_TOPOLOGY } from "@event-dispatcher/shared/topology";
 
 const config = {
   databaseUrl: requiredEnv("DATABASE_URL"),

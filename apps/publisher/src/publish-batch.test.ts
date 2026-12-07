@@ -6,7 +6,7 @@ import { requiredEnv } from "@event-dispatcher/shared/config";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
 import { DELIVERY_REQUESTED } from "@event-dispatcher/shared/messages";
 import { publishBatch } from "./publish-batch.ts";
-import { assertTopology, type Topology } from "./topology.ts";
+import { assertTopology, type Topology } from "@event-dispatcher/shared/topology";
 
 // Each run uses its own exchange and queue, so tests never touch the development queue.
 const topology: Topology = { exchange: `test.deliveries.${randomUUID()}`, queue: `test.deliveries.${randomUUID()}` };

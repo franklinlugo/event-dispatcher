@@ -55,6 +55,7 @@ Run from the repo root.
 | Test | `npm test` | ready (needs Postgres up; uses the `<db>_test` database, reset on every run) |
 | Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000) |
 | Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ; exits if the broker connection drops) |
+| Dev (worker) | `npm run dev:worker` | ready (consumes `deliveries.requested`, POSTs each delivery, records the attempt, then acks; failed deliveries stay `retrying` until retries exist) |
 | Create tenant | `npm run tenant:create -- "Name"` | ready (prints the API key once) |
 | Migrate | `npm run migrate` | ready (needs Postgres up; applies `packages/shared/migrations/*.sql`) |
 | Lint | `npm run lint` | not yet defined (tool pending decision) |

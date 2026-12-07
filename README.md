@@ -67,7 +67,7 @@ flowchart LR
 - [x] Register endpoints
 - [x] Publish events (event, deliveries and outbox in one transaction)
 - [x] Outbox publisher with publisher confirms
-- [ ] Worker delivers over HTTP
+- [x] Worker delivers over HTTP (manual ack after the attempt is stored)
 - [ ] Retries with exponential backoff + jitter
 - [ ] Dead letter queue
 

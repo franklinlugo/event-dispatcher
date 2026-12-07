@@ -1,0 +1,101 @@
+// Shared setup for worker tests: a real Postgres seed and a real HTTP server acting as the
+// webhook receiver.
+import { randomUUID } from "node:crypto";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import type pg from "pg";
+
+export interface SeededDelivery {
+  deliveryId: string;
+  eventId: string;
+  tenantId: string;
+}
+
+// Inserts a tenant, an endpoint pointing at `url`, an event, and one pending delivery.
+export async function seedDelivery(pool: pg.Pool, url: string): Promise<SeededDelivery> {
+  const tenant = await pool.query<{ id: string }>(
+    "INSERT INTO tenants (name, api_key_hash) VALUES ('shop', $1) RETURNING id",
+    [randomUUID()],
+  );
+  const tenantId = tenant.rows[0]!.id; // INSERT ... RETURNING always returns the row
+  const endpoint = await pool.query<{ id: string }>(
+    "INSERT INTO endpoints (tenant_id, url, secret, event_types) VALUES ($1, $2, 'whsec_test', '{order.paid}') RETURNING id",
+    [tenantId, url],
+  );
+  const event = await pool.query<{ id: string }>(
+    `INSERT INTO events (tenant_id, type, payload) VALUES ($1, 'order.paid', '{"orderId": 42}') RETURNING id`,
+    [tenantId],
+  );
+  const eventId = event.rows[0]!.id;
+  const delivery = await pool.query<{ id: string }>(
+    "INSERT INTO deliveries (event_id, endpoint_id) VALUES ($1, $2) RETURNING id",
+    [eventId, endpoint.rows[0]!.id],
+  );
+  return { deliveryId: delivery.rows[0]!.id, eventId, tenantId };
+}
+
+export async function resetDatabase(pool: pg.Pool): Promise<void> {
+  await pool.query("TRUNCATE delivery_attempts, deliveries, events, endpoints, tenants, outbox RESTART IDENTITY CASCADE");
+}
+
+export interface ReceivedRequest {
+  method: string;
+  path: string;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
+export interface Receiver {
+  url: string;
+  requests: ReceivedRequest[];
+  close(): Promise<void>;
+}
+
+// A webhook receiver on a random port. `respond` decides the response; leaving `res` unanswered
+// simulates an endpoint that hangs.
+export async function startReceiver(
+  respond: (req: http.IncomingMessage, res: http.ServerResponse) => void = (_req, res) => res.writeHead(200).end(),
+): Promise<Receiver> {
+  const requests: ReceivedRequest[] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+    req.on("end", () => {
+      requests.push({ method: req.method ?? "", path: req.url ?? "", headers: req.headers, body });
+      respond(req, res);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}/webhooks`,
+    requests,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections(); // drop hanging requests so close() does not wait for them
+        server.close(() => resolve());
+      }),
+  };
+}
+
+// A URL on which nothing listens, so the connection is refused.
+export async function unusedUrl(): Promise<string> {
+  const receiver = await startReceiver();
+  await receiver.close();
+  return receiver.url;
+}
+
+export interface RecordedLog {
+  level: string;
+  msg: string;
+  context: Record<string, unknown>;
+}
+
+// A logger that keeps entries in memory so tests can assert on them.
+export function recordingLogger() {
+  const entries: RecordedLog[] = [];
+  const write = (level: string) => (msg: string, context: Record<string, unknown> = {}) => {
+    entries.push({ level, msg, context });
+  };
+  return { entries, logger: { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") } };
+}

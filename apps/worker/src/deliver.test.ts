@@ -1,0 +1,148 @@
+import pg from "pg";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
+import { deliver } from "./deliver.ts";
+import { resetDatabase, seedDelivery, startReceiver, unusedUrl, type Receiver } from "./test-helpers.ts";
+
+let pool: pg.Pool;
+const receivers: Receiver[] = [];
+const options = { timeoutMs: 200 };
+
+async function receiver(respond?: Parameters<typeof startReceiver>[0]): Promise<Receiver> {
+  const started = await startReceiver(respond);
+  receivers.push(started);
+  return started;
+}
+
+async function deliveryRow(id: string) {
+  const result = await pool.query("SELECT status, attempt_count, last_attempt_at FROM deliveries WHERE id = $1", [id]);
+  return result.rows[0];
+}
+
+async function attempts(id: string) {
+  const result = await pool.query(
+    "SELECT attempt_number, status_code, duration_ms, error FROM delivery_attempts WHERE delivery_id = $1 ORDER BY attempt_number",
+    [id],
+  );
+  return result.rows;
+}
+
+beforeAll(() => {
+  pool = new pg.Pool({ connectionString: testDatabaseUrl() });
+});
+
+afterAll(async () => {
+  await pool.end();
+});
+
+beforeEach(async () => {
+  await resetDatabase(pool);
+});
+
+afterEach(async () => {
+  await Promise.all(receivers.splice(0).map((started) => started.close()));
+});
+
+describe("deliver", () => {
+  it("POSTs the event to the endpoint and marks the delivery succeeded", async () => {
+    const endpoint = await receiver();
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    const outcome = await deliver(pool, seeded.deliveryId, options);
+
+    expect(outcome).toMatchObject({ kind: "attempted", succeeded: true, attemptNumber: 1, statusCode: 200 });
+    expect(endpoint.requests).toHaveLength(1);
+    const [request] = endpoint.requests;
+    expect(request).toMatchObject({ method: "POST", path: "/webhooks" });
+    expect(request?.headers["content-type"]).toBe("application/json");
+    const body = JSON.parse(request?.body ?? "");
+    expect(body).toEqual({ type: "order.paid", timestamp: expect.any(String), data: { orderId: 42 } });
+    expect(Number.isNaN(Date.parse(body.timestamp))).toBe(false);
+
+    expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "succeeded", attempt_count: 1 });
+    expect((await deliveryRow(seeded.deliveryId)).last_attempt_at).toBeInstanceOf(Date);
+    expect(await attempts(seeded.deliveryId)).toEqual([
+      { attempt_number: 1, status_code: 200, duration_ms: expect.any(Number), error: null },
+    ]);
+  });
+
+  it("records a non-2xx response as a failed attempt", async () => {
+    const endpoint = await receiver((_req, res) => res.writeHead(500).end("boom"));
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    const outcome = await deliver(pool, seeded.deliveryId, options);
+
+    expect(outcome).toMatchObject({ kind: "attempted", succeeded: false, statusCode: 500 });
+    expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "retrying", attempt_count: 1 });
+    expect(await attempts(seeded.deliveryId)).toEqual([
+      { attempt_number: 1, status_code: 500, duration_ms: expect.any(Number), error: null },
+    ]);
+  });
+
+  it("records a timeout when the endpoint does not answer in time", async () => {
+    const endpoint = await receiver(() => {}); // never responds
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    const outcome = await deliver(pool, seeded.deliveryId, options);
+
+    expect(outcome).toMatchObject({ kind: "attempted", succeeded: false, statusCode: null });
+    expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "retrying", attempt_count: 1 });
+    expect(await attempts(seeded.deliveryId)).toEqual([
+      { attempt_number: 1, status_code: null, duration_ms: expect.any(Number), error: "timeout after 200ms" },
+    ]);
+  });
+
+  it("records a refused connection as a failed attempt", async () => {
+    const seeded = await seedDelivery(pool, await unusedUrl());
+
+    await deliver(pool, seeded.deliveryId, options);
+
+    const [attempt] = await attempts(seeded.deliveryId);
+    expect(attempt).toMatchObject({ status_code: null, error: expect.stringContaining("ECONNREFUSED") });
+    expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "retrying" });
+  });
+
+  it("does not follow redirects and counts them as failures", async () => {
+    const target = await receiver();
+    const endpoint = await receiver((_req, res) => res.writeHead(302, { location: target.url }).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    const outcome = await deliver(pool, seeded.deliveryId, options);
+
+    expect(outcome).toMatchObject({ succeeded: false, statusCode: 302 });
+    expect(target.requests).toHaveLength(0);
+  });
+
+  it("numbers attempts in order across retries", async () => {
+    let calls = 0;
+    const endpoint = await receiver((_req, res) => res.writeHead(++calls === 1 ? 503 : 200).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    await deliver(pool, seeded.deliveryId, options);
+    await deliver(pool, seeded.deliveryId, options);
+
+    expect((await attempts(seeded.deliveryId)).map((row) => [row.attempt_number, row.status_code])).toEqual([
+      [1, 503],
+      [2, 200],
+    ]);
+    expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "succeeded", attempt_count: 2 });
+  });
+
+  it("skips a delivery that already succeeded, so a duplicate message sends nothing", async () => {
+    const endpoint = await receiver();
+    const seeded = await seedDelivery(pool, endpoint.url);
+    await deliver(pool, seeded.deliveryId, options);
+
+    const outcome = await deliver(pool, seeded.deliveryId, options);
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "already_succeeded" });
+    expect(endpoint.requests).toHaveLength(1);
+    expect(await attempts(seeded.deliveryId)).toHaveLength(1);
+  });
+
+  it("skips a delivery that does not exist", async () => {
+    const outcome = await deliver(pool, "00000000-0000-4000-8000-000000000000", options);
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "not_found" });
+  });
+});

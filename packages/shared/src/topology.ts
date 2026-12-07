@@ -1,11 +1,12 @@
-// Declares the exchange, queue and binding the deliveries flow needs. Declarations are
-// idempotent, so this runs on every startup.
+// Declares the exchange, queue and binding the deliveries flow needs (publisher and worker both
+// call it, so either can start first). Declarations are idempotent, so this runs on every
+// startup.
 //
 // Why before publishing: RabbitMQ silently drops a message whose routing key matches no queue,
 // and still confirms it. Publishing before the binding exists would mark outbox rows as
 // published while the messages vanish.
 import type amqp from "amqplib";
-import { DELIVERIES_EXCHANGE, DELIVERIES_QUEUE, DELIVERY_REQUESTED } from "@event-dispatcher/shared/messages";
+import { DELIVERIES_EXCHANGE, DELIVERIES_QUEUE, DELIVERY_REQUESTED } from "./messages.ts";
 
 export interface Topology {
   exchange: string;
