@@ -92,23 +92,199 @@ flowchart LR
 
 ## Running locally
 
-> Work in progress. Today only the infrastructure runs.
+Requires Node.js 22.18 or later and Docker.
+
+### 1. Start the infrastructure
 
 ```bash
 npm install
 cp .env.example .env
 npm run infra:up      # PostgreSQL on :5432, RabbitMQ on :5672, management UI on :15672
+npm run migrate       # create the tables
+```
+
+### 2. Start the three processes
+
+Each one in its own terminal:
+
+```bash
+npm run dev:api        # HTTP API on :3000
+npm run dev:publisher  # moves outbox rows to RabbitMQ every second
+npm run dev:worker     # delivers webhooks, retries failures, sends exhausted ones to the DLQ
+```
+
+### 3. Send your first webhook
+
+Create a tenant and keep the API key it prints (it is shown only once):
+
+```bash
+npm run tenant:create -- "Demo shop"
+export KEY=ed_...     # the key printed above
+```
+
+Register an endpoint. For a public URL that shows incoming requests live, use
+[webhook.site](https://webhook.site):
+
+```bash
+curl -sS -X POST localhost:3000/endpoints \
+  -H "authorization: Bearer $KEY" -H "content-type: application/json" \
+  -d '{"url": "https://webhook.site/<your-id>", "eventTypes": ["order.paid"]}'
+```
+
+Publish an event:
+
+```bash
+curl -sS -X POST localhost:3000/events \
+  -H "authorization: Bearer $KEY" -H "content-type: application/json" \
+  -d '{"type": "order.paid", "payload": {"orderId": 42}}'
+```
+
+Within a second or two the request arrives at the endpoint with this body:
+
+```json
+{ "type": "order.paid", "timestamp": "2026-12-07T14:41:45.179Z", "data": { "orderId": 42 } }
+```
+
+### 4. Watch it work
+
+- **Logs**: the publisher logs `outbox batch published`; the worker logs `delivery succeeded`, or
+  `delivery failed, retry scheduled` with the wait in `retryInMs`.
+- **Database**: `docker compose exec postgres psql -U dispatcher -d event_dispatcher`, then look
+  at `deliveries` (status and attempt count) and `delivery_attempts` (status code, duration,
+  error of every attempt).
+- **Broker**: the RabbitMQ UI at [localhost:15672](http://localhost:15672) (user and password
+  `dispatcher`). Make the endpoint return an error to see the message wait in
+  `deliveries.retry.1`, `.2`, and so on, and end in `deliveries.dead` after the last attempt.
+
+### 5. Run the tests
+
+```bash
+npm test              # needs the infrastructure up; uses a separate <db>_test database
+npm run typecheck
 ```
 
 ## Design decisions
 
-Decisions are recorded here as the project grows: the context, the options considered, and why
-one was chosen.
+Each decision records the context, the options considered, and why one was chosen. The guiding
+rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 
-<!-- Template:
-### Decision title
-- **Context**:
-- **Options**:
-- **Decision**:
-- **Trade-offs**:
--->
+| # | Decision | Protects against |
+|---|----------|------------------|
+| 1 | [Transactional outbox](#1-transactional-outbox) | Losing an event when the process crashes between saving it and publishing it |
+| 2 | [Polling publisher with publisher confirms](#2-polling-publisher-with-publisher-confirms) | Marking a message as sent when the broker never stored it |
+| 3 | [Thin messages](#3-thin-messages) | Secrets in the broker, retries with stale data |
+| 4 | [Fan-out at event time](#4-fan-out-at-event-time) | One failing endpoint delaying or duplicating deliveries to the others |
+| 5 | [Manual ack after the outcome is stored](#5-manual-ack-after-the-outcome-is-stored) | Losing a delivery when a worker crashes mid-flight |
+| 6 | [Retry queues per tier with jittered expiration](#6-retry-queues-per-tier-with-jittered-expiration) | Retry storms and head-of-line blocking |
+| 7 | [Retry every non-2xx response](#7-retry-every-non-2xx-response) | Giving up on events a receiver would accept minutes later |
+| 8 | [Dead letter queue through the main queue's DLX](#8-dead-letter-queue-through-the-main-queues-dlx) | Exhausted or invalid messages disappearing |
+| 9 | [Crash-only processes](#9-crash-only-processes) | Half-broken processes that keep running after losing a dependency |
+| 10 | [Integration tests against real infrastructure](#10-integration-tests-against-real-infrastructure) | Tests that pass while the reliability guarantees are broken |
+
+### 1. Transactional outbox
+- **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
+  spans both systems, so a crash between the two writes either loses the event (saved, never
+  published) or delivers a phantom (published, then rolled back).
+- **Options**: publish from the API after the commit; publish before the commit; write an outbox
+  row in the same transaction and publish it from a separate process.
+- **Decision**: outbox. The event, its deliveries, and one outbox row per delivery are written in
+  one Postgres transaction. The API never talks to RabbitMQ.
+- **Trade-offs**: delivery starts up to one poll interval later (1 s), and a crash after
+  publishing but before marking the row publishes it again. Consumers must be idempotent (see 5).
+
+### 2. Polling publisher with publisher confirms
+- **Context**: something has to move outbox rows to RabbitMQ, and `publish()` alone only writes to
+  a socket buffer: if the broker dies right after, the message is gone but looks sent.
+- **Options**: polling with `SELECT ... FOR UPDATE SKIP LOCKED`; change data capture (Debezium,
+  logical replication); Postgres `LISTEN/NOTIFY`.
+- **Decision**: polling in batches of 100. Rows are marked published only after the broker
+  confirms every message in the batch. `SKIP LOCKED` lets several publishers run without
+  publishing the same rows. The exchange, queues, and bindings are declared before publishing,
+  because RabbitMQ confirms and silently drops a message that matches no queue.
+- **Trade-offs**: polling adds load and latency that CDC would avoid, but needs no extra
+  infrastructure. The batch's transaction stays open while publishing; with 100 rows that is
+  milliseconds.
+
+### 3. Thin messages
+- **Context**: the worker needs the endpoint URL, the payload, and (in phase 2) the signing secret.
+- **Options**: put everything in the message; send only ids and load the rest from Postgres.
+- **Decision**: a message is `{ "deliveryId": "..." }`. The worker reads everything else from
+  Postgres when it processes the message.
+- **Trade-offs**: one extra query per attempt. In exchange, secrets never travel through or rest in
+  the broker, and a retry two hours later uses the current data.
+
+### 4. Fan-out at event time
+- **Context**: one event can go to several endpoints, and each endpoint fails independently.
+- **Options**: one message per event, fanned out by the worker; one delivery row and one message
+  per endpoint, created when the event is accepted.
+- **Decision**: the API creates one delivery per active subscribed endpoint inside the event's
+  transaction, in a single `INSERT ... SELECT`.
+- **Trade-offs**: subscribers are fixed when the event is accepted, so an endpoint registered a
+  second later does not receive it. In exchange, each delivery has its own status, attempts, and
+  retries: a failing endpoint never delays or duplicates the others.
+
+### 5. Manual ack after the outcome is stored
+- **Context**: a worker can crash at any point while handling a message.
+- **Options**: auto-ack on receipt; ack after the HTTP call; ack after the attempt is stored.
+- **Decision**: the worker POSTs, stores the attempt and the delivery's new status in one
+  transaction, and only then acks. A delivery already `succeeded` or `dead` is skipped, so
+  duplicate messages send nothing. A prefetch of 10 spreads messages across workers.
+- **Trade-offs**: delivery is at-least-once. A crash after the POST but before storing the result
+  sends the webhook twice. Receivers will deduplicate with the `webhook-id` header added in
+  phase 2; today the body carries no id to deduplicate on.
+
+### 6. Retry queues per tier with jittered expiration
+- **Context**: a failed delivery must wait before the next attempt, with the wait growing each
+  time (exponential backoff) and randomized (jitter), so 1000 deliveries that failed together do
+  not retry together and knock the recovering endpoint over again.
+- **Options**: a `next_attempt_at` column and a poller in Postgres; the RabbitMQ delayed-message
+  plugin; one wait queue with per-message TTL; one TTL queue per backoff tier.
+- **Decision**: one queue per tier (`deliveries.retry.1` to `.5`, base waits of 10 s, 1 min,
+  5 min, 30 min, and 2 h, so 6 attempts over about 2.5 hours). Each message carries its own
+  expiration of the base wait ±20%. Nobody consumes these queues; when a message expires its
+  dead letter exchange routes it back to the main queue. The attempt number comes from Postgres,
+  not from message headers.
+- **Trade-offs**: RabbitMQ only expires the message at the head of a queue, so a single shared
+  wait queue would leave a 10 s retry stuck behind a 2 h one. Separate tiers bound that blocking
+  to one tier's jitter window. Queue arguments cannot change once a queue exists, so changing
+  the schedule in production needs RabbitMQ policies. The Postgres option is simpler to operate;
+  this one keeps waiting messages out of the database and uses only broker features.
+
+### 7. Retry every non-2xx response
+- **Context**: in a typical API a 4xx means "your request is wrong, do not retry".
+- **Options**: retry only network errors, timeouts, and 5xx; retry every non-2xx.
+- **Decision**: every failed attempt is retryable, 4xx included, as Stripe, Svix, and GitHub do.
+  A receiver's 404 or 401 is often a deploy or a configuration change in progress. Only our own
+  invalid input (a malformed queue message) is permanent.
+- **Trade-offs**: an endpoint that is truly gone receives all 6 attempts before the delivery is
+  marked dead. The circuit breaker planned for phase 2 addresses that.
+
+### 8. Dead letter queue through the main queue's DLX
+- **Context**: retries must end, and what they leave behind must stay inspectable and replayable.
+- **Options**: the worker publishes exhausted messages to a DLQ itself; the main queue declares a
+  dead letter exchange and the worker rejects the message.
+- **Decision**: after the last attempt the delivery is marked `dead` in Postgres and the message
+  is rejected without requeue; the main queue's DLX moves it to `deliveries.dead`, with an
+  `x-death` header recording why and when. Invalid messages take the same path.
+- **Trade-offs**: one mechanism covers both cases with no extra publish. Replay from the DLQ is a
+  phase 4 feature; until then, `deliveries` and `delivery_attempts` keep the full history.
+
+### 9. Crash-only processes
+- **Context**: the publisher and the worker can lose RabbitMQ or Postgres at any moment.
+- **Options**: reconnect and resume inside the process; exit and let the supervisor restart it.
+- **Decision**: on a lost broker connection or an error they cannot handle, both processes exit
+  with code 1. Nothing is lost: unpublished outbox rows stay pending and unacked messages return to
+  the queue. On SIGTERM they stop taking work, finish what is in progress, and exit cleanly.
+- **Trade-offs**: needs a supervisor (Docker restart policy, systemd). A message that always
+  triggers the same unexpected error would make the worker restart in a loop; the log shows it.
+
+### 10. Integration tests against real infrastructure
+- **Context**: the interesting behavior lives in Postgres transactions, broker confirms, acks,
+  dead lettering, and real HTTP. Mocks would test our assumptions about them, not the guarantees.
+- **Options**: unit tests with mocked `pg`, `amqplib`, and `fetch`; integration tests against the
+  Postgres and RabbitMQ from `compose.yaml` and a local HTTP receiver.
+- **Decision**: integration tests. Failures are provoked for real: a Postgres trigger that breaks
+  an insert, a publish to a missing exchange, an endpoint that hangs or redirects. Each
+  reliability test was checked by breaking the code it protects and watching it fail.
+- **Trade-offs**: tests need Docker running and take a few seconds instead of milliseconds. Test
+  files run one at a time because they share the test database.
