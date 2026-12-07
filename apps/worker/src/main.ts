@@ -2,7 +2,7 @@ import amqp from "amqplib";
 import pg from "pg";
 import { logLevelEnv, requiredEnv } from "@event-dispatcher/shared/config";
 import { createLogger } from "@event-dispatcher/shared/logger";
-import { assertTopology, DELIVERIES_TOPOLOGY } from "@event-dispatcher/shared/topology";
+import { assertTopology, DELIVERIES_TOPOLOGY, maxAttempts } from "@event-dispatcher/shared/topology";
 import { startConsumer } from "./consumer.ts";
 
 const config = {
@@ -19,7 +19,7 @@ const pool = new pg.Pool({ connectionString: config.databaseUrl });
 pool.on("error", (error) => logger.error("idle database client error", { error: error.message }));
 
 const connection = await amqp.connect(config.rabbitmqUrl);
-const channel = await connection.createChannel();
+const channel = await connection.createConfirmChannel();
 await assertTopology(channel, DELIVERIES_TOPOLOGY);
 
 // Crash-only: on a lost broker connection or an error we cannot handle, exit and let the process
@@ -38,13 +38,18 @@ channel.on("close", () => exit("broker channel closed unexpectedly"));
 const consumer = await startConsumer({
   pool,
   channel,
-  queue: DELIVERIES_TOPOLOGY.queue,
+  topology: DELIVERIES_TOPOLOGY,
   logger,
   timeoutMs: config.timeoutMs,
   prefetch: config.prefetch,
+  random: Math.random,
   onFatal: () => exit("unrecoverable error while processing a delivery"),
 });
-logger.info("worker started", { queue: DELIVERIES_TOPOLOGY.queue, prefetch: config.prefetch });
+logger.info("worker started", {
+  queue: DELIVERIES_TOPOLOGY.queue,
+  prefetch: config.prefetch,
+  maxAttempts: maxAttempts(DELIVERIES_TOPOLOGY),
+});
 
 // On SIGTERM stop taking messages, finish the ones in progress, then close everything.
 async function shutdown(signal: string): Promise<void> {

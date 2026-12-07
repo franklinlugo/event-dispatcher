@@ -68,8 +68,8 @@ flowchart LR
 - [x] Publish events (event, deliveries and outbox in one transaction)
 - [x] Outbox publisher with publisher confirms
 - [x] Worker delivers over HTTP (manual ack after the attempt is stored)
-- [ ] Retries with exponential backoff + jitter
-- [ ] Dead letter queue
+- [x] Retries with exponential backoff + jitter (one TTL queue per tier, per-message jittered expiration)
+- [x] Dead letter queue (exhausted deliveries and invalid messages)
 
 ### Phase 2: Robustness
 - [ ] Idempotency keys

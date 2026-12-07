@@ -6,10 +6,10 @@ import { requiredEnv } from "@event-dispatcher/shared/config";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
 import { DELIVERY_REQUESTED } from "@event-dispatcher/shared/messages";
 import { publishBatch } from "./publish-batch.ts";
-import { assertTopology, type Topology } from "@event-dispatcher/shared/topology";
+import { assertTopology, deleteTopology, deliveriesTopology } from "@event-dispatcher/shared/topology";
 
 // Each run uses its own exchange and queue, so tests never touch the development queue.
-const topology: Topology = { exchange: `test.deliveries.${randomUUID()}`, queue: `test.deliveries.${randomUUID()}` };
+const topology = deliveriesTopology(`test.deliveries.${randomUUID()}`, []);
 
 let pool: pg.Pool;
 let connection: amqp.ChannelModel;
@@ -61,8 +61,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   const cleanup = await connection.createChannel();
-  await cleanup.deleteQueue(topology.queue);
-  await cleanup.deleteExchange(topology.exchange);
+  await deleteTopology(cleanup, topology);
   await connection.close();
   await pool.end();
 });

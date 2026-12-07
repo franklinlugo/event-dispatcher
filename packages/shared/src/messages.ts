@@ -8,7 +8,3 @@ export interface DeliveryRequestedMessage {
   deliveryId: string;
 }
 
-// RabbitMQ topology for deliveries. The publisher sends to the exchange with the message's
-// routing key; the binding routes DELIVERY_REQUESTED messages to the queue the worker consumes.
-export const DELIVERIES_EXCHANGE = "deliveries";
-export const DELIVERIES_QUEUE = "deliveries.requested";

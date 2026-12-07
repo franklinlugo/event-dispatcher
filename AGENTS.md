@@ -55,7 +55,7 @@ Run from the repo root.
 | Test | `npm test` | ready (needs Postgres up; uses the `<db>_test` database, reset on every run) |
 | Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000) |
 | Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ; exits if the broker connection drops) |
-| Dev (worker) | `npm run dev:worker` | ready (consumes `deliveries.requested`, POSTs each delivery, records the attempt, then acks; failed deliveries stay `retrying` until retries exist) |
+| Dev (worker) | `npm run dev:worker` | ready (consumes `deliveries.requested`, POSTs each delivery, records the attempt, then acks; failures wait in `deliveries.retry.N` and return, up to 6 attempts over ~2.5 h, then go to `deliveries.dead`) |
 | Create tenant | `npm run tenant:create -- "Name"` | ready (prints the API key once) |
 | Migrate | `npm run migrate` | ready (needs Postgres up; applies `packages/shared/migrations/*.sql`) |
 | Lint | `npm run lint` | not yet defined (tool pending decision) |
@@ -72,7 +72,7 @@ Update this table when a command is added or changes.
 - **Naming**: files `kebab-case.ts`; types/classes `PascalCase`; functions/variables `camelCase`; constants `UPPER_SNAKE_CASE`; SQL tables/columns `snake_case`, tables plural.
 - **SQL**: parameterized queries only (`$1, $2`), never string interpolation. Migrations are numbered, forward-only `.sql` files in `packages/shared/migrations/` (`0002_short_name.sql`). Never edit an applied migration; add a new one.
 - **Typecheck scripts**: a workspace gets a `typecheck` script once it has `.ts` files (an empty `src` makes `tsc` fail).
-- **Error handling**: validate input at the edges (HTTP, queue messages). Throw typed errors; never swallow errors silently. Distinguish retryable failures (network, 5xx, timeouts) from permanent ones (4xx, invalid payload). Workers ack only after the outcome is persisted.
+- **Error handling**: validate input at the edges (HTTP, queue messages). Throw typed errors; never swallow errors silently. Every failed delivery attempt is retryable: network errors, timeouts, and any non-2xx response, 4xx included (a receiver's 404 or 401 is often a deploy or config change in progress). Only our own invalid input is permanent: an invalid queue message goes straight to the DLQ. Workers ack only after the outcome is persisted.
 - **Logging**: structured JSON to stdout, one object per line, with a `level`, `msg`, and context ids (`tenantId`, `eventId`, `deliveryId`). Never log secrets, signing keys, or full payloads.
 - **Config**: read environment variables only through the helpers in `@event-dispatcher/shared/config`; each app builds its config once at startup in its entry file. Fail fast on missing or malformed config.
 - Prefer simple, readable code over clever abstractions.

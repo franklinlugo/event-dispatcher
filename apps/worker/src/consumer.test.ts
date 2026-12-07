@@ -1,33 +1,39 @@
 import { randomUUID } from "node:crypto";
+import type http from "node:http";
 import amqp from "amqplib";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { requiredEnv } from "@event-dispatcher/shared/config";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
-import { assertTopology, type Topology } from "@event-dispatcher/shared/topology";
+import { assertTopology, deleteTopology, deliveriesTopology, type Topology } from "@event-dispatcher/shared/topology";
 import { startConsumer } from "./consumer.ts";
 import { recordingLogger, resetDatabase, seedDelivery, startReceiver, type Receiver } from "./test-helpers.ts";
 
-// Each run uses its own exchange and queue, so tests never touch the development queue.
-const topology: Topology = { exchange: `test.deliveries.${randomUUID()}`, queue: `test.deliveries.${randomUUID()}` };
+// Each run uses its own exchange and queues, so tests never touch the development broker state.
+// Retry waits are milliseconds long so the full retry cycle runs inside one test.
+const topology = deliveriesTopology(`test.deliveries.${randomUUID()}`, [50, 100]); // 3 attempts
 
 let pool: pg.Pool;
 let connection: amqp.ChannelModel;
-let channel: amqp.Channel;
+let channel: amqp.ConfirmChannel;
 let endpoint: Receiver;
+
+async function openChannel(): Promise<amqp.ConfirmChannel> {
+  const opened = await connection.createConfirmChannel();
+  opened.on("error", () => {});
+  return opened;
+}
 
 function send(content: string): void {
   channel.sendToQueue(topology.queue, Buffer.from(content), { persistent: true });
 }
 
-// Closing the consumer's channel returns its unacked messages to the queue, so after this the
-// queue holds exactly the messages that were never acked.
-async function messagesLeftInQueue(): Promise<amqp.GetMessage[]> {
-  await channel.close().catch(() => {});
+// Removes and returns every message in a queue.
+async function drain(queue: string): Promise<amqp.GetMessage[]> {
   const inspect = await connection.createChannel();
   const messages: amqp.GetMessage[] = [];
   for (;;) {
-    const message = await inspect.get(topology.queue, { noAck: true });
+    const message = await inspect.get(queue, { noAck: true });
     if (message === false) break;
     messages.push(message);
   }
@@ -35,10 +41,39 @@ async function messagesLeftInQueue(): Promise<amqp.GetMessage[]> {
   return messages;
 }
 
-function start(onFatal: (error: unknown) => void = () => {}) {
+// Closing the consumer's channel returns its unacked messages to the queue, so after this the
+// main queue holds exactly the messages that were never acked or rejected.
+async function closeConsumerChannel(): Promise<void> {
+  await channel.close().catch(() => {});
+}
+
+function start(options: { onFatal?: (error: unknown) => void; topology?: Topology; random?: () => number } = {}) {
   const { entries, logger } = recordingLogger();
-  const consumer = startConsumer({ pool, channel, queue: topology.queue, logger, timeoutMs: 200, prefetch: 10, onFatal });
+  const consumer = startConsumer({
+    pool,
+    channel,
+    topology: options.topology ?? topology,
+    logger,
+    timeoutMs: 200,
+    prefetch: 10,
+    random: options.random ?? Math.random,
+    onFatal: options.onFatal ?? (() => {}),
+  });
   return { entries, consumer };
+}
+
+async function useReceiver(respond: (req: http.IncomingMessage, res: http.ServerResponse) => void): Promise<void> {
+  await endpoint.close();
+  endpoint = await startReceiver(respond);
+}
+
+async function deliveryState(id: string) {
+  const delivery = await pool.query("SELECT status, attempt_count FROM deliveries WHERE id = $1", [id]);
+  const attempts = await pool.query<{ status_code: number | null }>(
+    "SELECT status_code FROM delivery_attempts WHERE delivery_id = $1 ORDER BY attempt_number",
+    [id],
+  );
+  return { ...delivery.rows[0], statusCodes: attempts.rows.map((row) => row.status_code) };
 }
 
 beforeAll(async () => {
@@ -51,24 +86,22 @@ beforeAll(async () => {
 
 afterAll(async () => {
   const cleanup = await connection.createChannel();
-  await cleanup.deleteQueue(topology.queue);
-  await cleanup.deleteExchange(topology.exchange);
+  await deleteTopology(cleanup, topology);
   await connection.close();
   await pool.end();
 });
 
 beforeEach(async () => {
   await resetDatabase(pool);
+  for (const queue of [topology.queue, topology.deadLetterQueue, ...topology.retries.map((tier) => tier.queue)]) {
+    await drain(queue);
+  }
   endpoint = await startReceiver();
-  channel = await connection.createChannel();
-  channel.on("error", () => {});
-  await messagesLeftInQueue(); // start from an empty queue
-  channel = await connection.createChannel();
-  channel.on("error", () => {});
+  channel = await openChannel();
 });
 
 afterEach(async () => {
-  await channel.close().catch(() => {});
+  await closeConsumerChannel();
   await endpoint.close();
 });
 
@@ -79,28 +112,91 @@ describe("delivery consumer", () => {
 
     send(JSON.stringify({ deliveryId: seeded.deliveryId }));
 
-    await vi.waitFor(async () => {
-      const result = await pool.query("SELECT status FROM deliveries WHERE id = $1", [seeded.deliveryId]);
-      expect(result.rows[0]).toEqual({ status: "succeeded" });
-    });
+    await vi.waitFor(async () => expect(await deliveryState(seeded.deliveryId)).toMatchObject({ status: "succeeded" }));
     await (await consumer).stop();
+    await closeConsumerChannel();
     expect(endpoint.requests).toHaveLength(1);
-    expect(await messagesLeftInQueue()).toHaveLength(0);
+    expect(await drain(topology.queue)).toHaveLength(0);
+  });
+
+  it("retries a failed delivery through the retry queue, including 4xx responses", async () => {
+    let calls = 0;
+    await useReceiver((_req, res) => res.writeHead(++calls === 1 ? 404 : 200).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+    const { consumer } = start();
+
+    send(JSON.stringify({ deliveryId: seeded.deliveryId }));
+
+    await vi.waitFor(async () =>
+      expect(await deliveryState(seeded.deliveryId)).toEqual({ status: "succeeded", attempt_count: 2, statusCodes: [404, 200] }),
+    );
+    await (await consumer).stop();
+    await closeConsumerChannel();
+    expect(await drain(topology.queue)).toHaveLength(0);
+    expect(await drain(topology.deadLetterQueue)).toHaveLength(0);
+  });
+
+  it("parks a failed delivery in the retry queue of its tier with a jittered expiration", async () => {
+    // Long waits so the message is still parked when the test looks at it.
+    const slow = deliveriesTopology(`test.deliveries.${randomUUID()}`, [60_000, 120_000]);
+    const setup = await connection.createChannel();
+    await assertTopology(setup, slow);
+    try {
+      await useReceiver((_req, res) => res.writeHead(503).end());
+      const seeded = await seedDelivery(pool, endpoint.url);
+      const { consumer } = start({ topology: slow, random: () => 0 });
+
+      channel.sendToQueue(slow.queue, Buffer.from(JSON.stringify({ deliveryId: seeded.deliveryId })));
+
+      await vi.waitFor(async () => expect(await deliveryState(seeded.deliveryId)).toMatchObject({ attempt_count: 1 }));
+      await (await consumer).stop();
+      await vi.waitFor(async () => expect((await setup.checkQueue(slow.retries[0]!.queue)).messageCount).toBe(1));
+      const [parked] = await drain(slow.retries[0]!.queue);
+      expect(JSON.parse(parked!.content.toString())).toEqual({ deliveryId: seeded.deliveryId });
+      expect(parked!.properties.expiration).toBe("48000"); // 60 s base, random() = 0 → 20% less
+      expect(parked!.properties.deliveryMode).toBe(2); // persistent
+      expect(await drain(slow.retries[1]!.queue)).toHaveLength(0);
+    } finally {
+      await deleteTopology(setup, slow);
+      await setup.close();
+    }
+  });
+
+  it("marks the delivery dead and moves the message to the DLQ after the last attempt", async () => {
+    await useReceiver((_req, res) => res.writeHead(500).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+    const { consumer } = start();
+
+    send(JSON.stringify({ deliveryId: seeded.deliveryId }));
+
+    await vi.waitFor(async () =>
+      expect(await deliveryState(seeded.deliveryId)).toEqual({ status: "dead", attempt_count: 3, statusCodes: [500, 500, 500] }),
+    );
+    await (await consumer).stop();
+    await closeConsumerChannel();
+    const dead = await drain(topology.deadLetterQueue);
+    expect(dead).toHaveLength(1);
+    expect(JSON.parse(dead[0]!.content.toString())).toEqual({ deliveryId: seeded.deliveryId });
+    expect(dead[0]!.properties.headers?.["x-death"]?.[0]).toMatchObject({ reason: "rejected", queue: topology.queue });
+    expect(await drain(topology.queue)).toHaveLength(0);
+    expect(endpoint.requests).toHaveLength(3);
   });
 
   it.each([
     ["malformed JSON", "{not json"],
     ["a missing deliveryId", JSON.stringify({ id: "x" })],
     ["a deliveryId that is not a UUID", JSON.stringify({ deliveryId: "42" })],
-  ])("rejects a message with %s without requeueing it or calling anyone", async (_case, content) => {
+  ])("sends a message with %s straight to the DLQ without calling anyone", async (_case, content) => {
     const { entries, consumer } = start();
 
     send(content);
 
     await vi.waitFor(() => expect(entries.some((entry) => entry.msg === "invalid message rejected")).toBe(true));
     await (await consumer).stop();
+    await closeConsumerChannel();
     expect(endpoint.requests).toHaveLength(0);
-    expect(await messagesLeftInQueue()).toHaveLength(0);
+    expect(await drain(topology.queue)).toHaveLength(0);
+    expect((await drain(topology.deadLetterQueue)).map((message) => message.content.toString())).toEqual([content]);
   });
 
   it("leaves the message unacked when the outcome cannot be stored, so it is redelivered", async () => {
@@ -113,17 +209,17 @@ describe("delivery consumer", () => {
     `);
     try {
       const onFatal = vi.fn();
-      start(onFatal);
+      start({ onFatal });
 
       send(JSON.stringify({ deliveryId: seeded.deliveryId }));
 
       await vi.waitFor(() => expect(onFatal).toHaveBeenCalledTimes(1));
       expect(endpoint.requests).toHaveLength(1); // the POST happened, but its result was not stored
-      const left = await messagesLeftInQueue();
+      await closeConsumerChannel();
+      const left = await drain(topology.queue);
       expect(left).toHaveLength(1);
       expect(left[0]?.fields.redelivered).toBe(true);
-      const result = await pool.query("SELECT status, attempt_count FROM deliveries WHERE id = $1", [seeded.deliveryId]);
-      expect(result.rows[0]).toEqual({ status: "pending", attempt_count: 0 });
+      expect(await deliveryState(seeded.deliveryId)).toEqual({ status: "pending", attempt_count: 0, statusCodes: [] });
     } finally {
       await pool.query("DROP TRIGGER fail_attempt_insert ON delivery_attempts; DROP FUNCTION fail_attempt_insert();");
     }

@@ -6,7 +6,7 @@ import { resetDatabase, seedDelivery, startReceiver, unusedUrl, type Receiver } 
 
 let pool: pg.Pool;
 const receivers: Receiver[] = [];
-const options = { timeoutMs: 200 };
+const options = { timeoutMs: 200, maxAttempts: 3 };
 
 async function receiver(respond?: Parameters<typeof startReceiver>[0]): Promise<Receiver> {
   const started = await startReceiver(respond);
@@ -72,7 +72,7 @@ describe("deliver", () => {
 
     const outcome = await deliver(pool, seeded.deliveryId, options);
 
-    expect(outcome).toMatchObject({ kind: "attempted", succeeded: false, statusCode: 500 });
+    expect(outcome).toMatchObject({ kind: "attempted", succeeded: false, statusCode: 500, status: "retrying" });
     expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "retrying", attempt_count: 1 });
     expect(await attempts(seeded.deliveryId)).toEqual([
       { attempt_number: 1, status_code: 500, duration_ms: expect.any(Number), error: null },
@@ -138,6 +138,38 @@ describe("deliver", () => {
     expect(outcome).toEqual({ kind: "skipped", reason: "already_succeeded" });
     expect(endpoint.requests).toHaveLength(1);
     expect(await attempts(seeded.deliveryId)).toHaveLength(1);
+  });
+
+  it("treats a 4xx response as retryable", async () => {
+    const endpoint = await receiver((_req, res) => res.writeHead(404).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    const outcome = await deliver(pool, seeded.deliveryId, options);
+
+    expect(outcome).toMatchObject({ succeeded: false, statusCode: 404, status: "retrying" });
+    expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "retrying" });
+  });
+
+  it("marks the delivery dead when the last attempt fails", async () => {
+    const endpoint = await receiver((_req, res) => res.writeHead(500).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    const outcomes = [];
+    for (let i = 0; i < 3; i++) outcomes.push(await deliver(pool, seeded.deliveryId, options));
+
+    expect(outcomes.map((outcome) => outcome.kind === "attempted" && outcome.status)).toEqual(["retrying", "retrying", "dead"]);
+    expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "dead", attempt_count: 3 });
+  });
+
+  it("skips a dead delivery, so a duplicate message sends nothing", async () => {
+    const endpoint = await receiver((_req, res) => res.writeHead(500).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+    for (let i = 0; i < 3; i++) await deliver(pool, seeded.deliveryId, options);
+
+    const outcome = await deliver(pool, seeded.deliveryId, options);
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "dead" });
+    expect(endpoint.requests).toHaveLength(3);
   });
 
   it("skips a delivery that does not exist", async () => {
