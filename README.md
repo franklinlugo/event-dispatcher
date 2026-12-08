@@ -73,7 +73,7 @@ flowchart LR
 
 ### Phase 2: Robustness
 - [ ] Idempotency keys
-- [ ] HMAC signatures
+- [x] HMAC signatures (Standard Webhooks headers, `webhook-id` for receiver-side deduplication)
 - [ ] Per-tenant isolation and rate limiting
 - [ ] Circuit breaker for failing endpoints
 
@@ -145,6 +145,14 @@ Within a second or two the request arrives at the endpoint with this body:
 { "type": "order.paid", "timestamp": "2026-12-07T14:41:45.179Z", "data": { "orderId": 42 } }
 ```
 
+and headers like these (see [Verifying webhooks](#verifying-webhooks)):
+
+```
+webhook-id: 3f0c1b0e-6a8f-4d43-9a57-0d4b8c2f9e11
+webhook-timestamp: 1796731200
+webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
+```
+
 ### 4. Watch it work
 
 - **Logs**: the publisher logs `outbox batch published`; the worker logs `delivery succeeded`, or
@@ -163,6 +171,47 @@ npm test              # needs the infrastructure up; uses a separate <db>_test d
 npm run typecheck
 ```
 
+## Verifying webhooks
+
+Webhooks follow [Standard Webhooks](https://www.standardwebhooks.com), so receivers can verify
+them with the official libraries in any language, or with a few lines of code. Every request
+carries three headers:
+
+| Header | Value |
+|--------|-------|
+| `webhook-id` | The event id. The same on every retry: use it to drop duplicates. |
+| `webhook-timestamp` | Unix seconds of this attempt. Each retry gets a new one. |
+| `webhook-signature` | `v1,` + base64 HMAC-SHA256 of `id.timestamp.body`, keyed with the endpoint secret. |
+
+The secret is returned once by `POST /endpoints` (`whsec_...`); the key is the base64 part after
+the prefix. A receiver in Node:
+
+```ts
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+function verifyWebhook(secret: string, headers: Record<string, string | undefined>, rawBody: string): boolean {
+  const id = headers["webhook-id"];
+  const timestamp = headers["webhook-timestamp"];
+  const signatures = headers["webhook-signature"];
+  if (!id || !timestamp || !signatures) return false;
+  // Reject old (or non-numeric) timestamps so a captured webhook cannot be replayed later.
+  if (!(Math.abs(Date.now() / 1000 - Number(timestamp)) <= 5 * 60)) return false;
+  const key = Buffer.from(secret.slice("whsec_".length), "base64");
+  const expected = createHmac("sha256", key).update(`${id}.${timestamp}.${rawBody}`).digest("base64");
+  // The header may hold several space-separated signatures (e.g. during a secret rotation).
+  return signatures.split(" ").some((signature) => {
+    const [version, value] = signature.split(",");
+    if (version !== "v1" || !value) return false;
+    const a = Buffer.from(value);
+    const b = Buffer.from(expected);
+    return a.length === b.length && timingSafeEqual(a, b); // constant time: no timing leaks
+  });
+}
+```
+
+Verify the raw body exactly as received: parsing and re-serializing the JSON changes the bytes and
+breaks the signature.
+
 ## Design decisions
 
 Each decision records the context, the options considered, and why one was chosen. The guiding
@@ -180,6 +229,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 8 | [Dead letter queue through the main queue's DLX](#8-dead-letter-queue-through-the-main-queues-dlx) | Exhausted or invalid messages disappearing |
 | 9 | [Crash-only processes](#9-crash-only-processes) | Half-broken processes that keep running after losing a dependency |
 | 10 | [Integration tests against real infrastructure](#10-integration-tests-against-real-infrastructure) | Tests that pass while the reliability guarantees are broken |
+| 11 | [Standard Webhooks signatures](#11-standard-webhooks-signatures) | Forged, altered, replayed, or duplicated webhooks at the receiver |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -206,7 +256,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   milliseconds.
 
 ### 3. Thin messages
-- **Context**: the worker needs the endpoint URL, the payload, and (in phase 2) the signing secret.
+- **Context**: the worker needs the endpoint URL, the payload, and the endpoint's signing secret.
 - **Options**: put everything in the message; send only ids and load the rest from Postgres.
 - **Decision**: a message is `{ "deliveryId": "..." }`. The worker reads everything else from
   Postgres when it processes the message.
@@ -230,8 +280,8 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   transaction, and only then acks. A delivery already `succeeded` or `dead` is skipped, so
   duplicate messages send nothing. A prefetch of 10 spreads messages across workers.
 - **Trade-offs**: delivery is at-least-once. A crash after the POST but before storing the result
-  sends the webhook twice. Receivers will deduplicate with the `webhook-id` header added in
-  phase 2; today the body carries no id to deduplicate on.
+  sends the webhook twice. Receivers deduplicate with the `webhook-id` header, which is the same
+  on every attempt (see decision 11).
 
 ### 6. Retry queues per tier with jittered expiration
 - **Context**: a failed delivery must wait before the next attempt, with the wait growing each
@@ -288,3 +338,17 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   reliability test was checked by breaking the code it protects and watching it fail.
 - **Trade-offs**: tests need Docker running and take a few seconds instead of milliseconds. Test
   files run one at a time because they share the test database.
+
+### 11. Standard Webhooks signatures
+- **Context**: an endpoint is a public URL, so anyone can POST to it. The receiver needs to know
+  that a webhook came from us, was not altered, is not an old one replayed, and is not a duplicate.
+- **Options**: a static token in a header; our own HMAC scheme; the Standard Webhooks scheme.
+- **Decision**: Standard Webhooks v1. HMAC-SHA256 of `id.timestamp.body` with a per-endpoint
+  secret. `webhook-id` is the event id, constant across retries. `webhook-timestamp` is the time of
+  each attempt, so every retry is signed again and passes the receiver's freshness check even
+  hours later. The secret is read from Postgres by the worker and never goes through the broker
+  or the logs.
+- **Trade-offs**: a static token leaks once and works forever, and does not cover the body; a
+  signature does both. The secret is stored retrievable, not hashed, because the worker needs it
+  to sign; encryption at rest is a later improvement. Following the standard costs nothing and
+  lets receivers use the official verifier libraries instead of ours.

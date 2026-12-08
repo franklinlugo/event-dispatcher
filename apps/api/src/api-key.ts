@@ -11,7 +11,8 @@ export function hashApiKey(apiKey: string): string {
   return createHash("sha256").update(apiKey).digest("hex");
 }
 
-// Shared with each endpoint so the receiver can verify HMAC signatures (Phase 2).
+// Shared with each endpoint so the receiver can verify HMAC signatures. Standard Webhooks
+// format: "whsec_" + standard base64 (not base64url), which the official verifier libraries expect.
 export function generateSigningSecret(): string {
-  return `whsec_${randomBytes(24).toString("base64url")}`;
+  return `whsec_${randomBytes(24).toString("base64")}`;
 }

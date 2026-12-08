@@ -5,6 +5,9 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type pg from "pg";
 
+// A Standard Webhooks secret (base64 after the prefix), as the API generates them.
+export const TEST_SIGNING_SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+
 export interface SeededDelivery {
   deliveryId: string;
   eventId: string;
@@ -19,8 +22,8 @@ export async function seedDelivery(pool: pg.Pool, url: string): Promise<SeededDe
   );
   const tenantId = tenant.rows[0]!.id; // INSERT ... RETURNING always returns the row
   const endpoint = await pool.query<{ id: string }>(
-    "INSERT INTO endpoints (tenant_id, url, secret, event_types) VALUES ($1, $2, 'whsec_test', '{order.paid}') RETURNING id",
-    [tenantId, url],
+    "INSERT INTO endpoints (tenant_id, url, secret, event_types) VALUES ($1, $2, $3, '{order.paid}') RETURNING id",
+    [tenantId, url, TEST_SIGNING_SECRET],
   );
   const event = await pool.query<{ id: string }>(
     `INSERT INTO events (tenant_id, type, payload) VALUES ($1, 'order.paid', '{"orderId": 42}') RETURNING id`,

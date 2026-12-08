@@ -6,6 +6,7 @@ import type { AttemptResult } from "./send-webhook.ts";
 export interface DeliveryToSend {
   status: "pending" | "retrying" | "succeeded" | "dead";
   url: string;
+  secret: string; // endpoint signing secret; never logged, never sent through the broker
   eventId: string;
   tenantId: string;
   type: string;
@@ -18,13 +19,14 @@ export async function loadDelivery(db: Db, deliveryId: string): Promise<Delivery
   const result = await db.query<{
     status: DeliveryToSend["status"];
     url: string;
+    secret: string;
     event_id: string;
     tenant_id: string;
     type: string;
     payload: unknown;
     created_at: Date;
   }>(
-    `SELECT d.status, en.url, ev.id AS event_id, ev.tenant_id, ev.type, ev.payload, ev.created_at
+    `SELECT d.status, en.url, en.secret, ev.id AS event_id, ev.tenant_id, ev.type, ev.payload, ev.created_at
      FROM deliveries d
      JOIN events ev ON ev.id = d.event_id
      JOIN endpoints en ON en.id = d.endpoint_id
@@ -36,6 +38,7 @@ export async function loadDelivery(db: Db, deliveryId: string): Promise<Delivery
   return {
     status: row.status,
     url: row.url,
+    secret: row.secret,
     eventId: row.event_id,
     tenantId: row.tenant_id,
     type: row.type,

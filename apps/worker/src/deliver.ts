@@ -10,6 +10,7 @@
 import type pg from "pg";
 import { loadDelivery, recordAttempt, type DeliveryStatus } from "./queries.ts";
 import { sendWebhook, type AttemptResult } from "./send-webhook.ts";
+import { signWebhook } from "./signature.ts";
 
 export type DeliverOutcome =
   | { kind: "skipped"; reason: "not_found" | "already_succeeded" | "dead" }
@@ -24,16 +25,24 @@ export type DeliverOutcome =
 export async function deliver(
   pool: pg.Pool,
   deliveryId: string,
-  options: { timeoutMs: number; maxAttempts: number },
+  options: { timeoutMs: number; maxAttempts: number; now?: () => Date },
 ): Promise<DeliverOutcome> {
   const delivery = await loadDelivery(pool, deliveryId);
   if (!delivery) return { kind: "skipped", reason: "not_found" };
   if (delivery.status === "succeeded") return { kind: "skipped", reason: "already_succeeded" };
   if (delivery.status === "dead") return { kind: "skipped", reason: "dead" };
 
-  // Body follows the Standard Webhooks shape. Signature headers arrive in phase 2.
+  // Standard Webhooks: the body carries the event time; the headers carry the attempt time and
+  // a signature over the exact body string sent.
   const body = JSON.stringify({ type: delivery.type, timestamp: delivery.createdAt.toISOString(), data: delivery.payload });
-  const attempt = await sendWebhook(delivery.url, body, options.timeoutMs);
+  const now = options.now?.() ?? new Date();
+  const headers = signWebhook({
+    id: delivery.eventId,
+    timestamp: Math.floor(now.getTime() / 1000),
+    body,
+    secret: delivery.secret,
+  });
+  const attempt = await sendWebhook(delivery.url, body, headers, options.timeoutMs);
   const { attemptNumber, status } = await recordAttempt(pool, deliveryId, attempt, options.maxAttempts);
   return { kind: "attempted", attemptNumber, status, eventId: delivery.eventId, tenantId: delivery.tenantId, ...attempt };
 }

@@ -45,7 +45,9 @@ describe("POST /endpoints", () => {
 
     expect(response.status).toBe(201);
     expect(body).toMatchObject({ url: "https://shop.example/webhooks", eventTypes: ["order.paid"] });
-    expect(body.secret).toMatch(/^whsec_/);
+    // Standard Webhooks format: "whsec_" + standard base64 of 24 random bytes.
+    expect(body.secret).toMatch(/^whsec_[A-Za-z0-9+/]{32}$/);
+    expect(Buffer.from(body.secret.slice("whsec_".length), "base64")).toHaveLength(24);
 
     const stored = await api.pool.query(
       "SELECT tenant_id, url, event_types, secret, is_active FROM endpoints WHERE id = $1",

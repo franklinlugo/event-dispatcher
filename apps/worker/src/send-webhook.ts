@@ -13,13 +13,18 @@ export interface AttemptResult {
   error: string | null;
 }
 
-export async function sendWebhook(url: string, body: string, timeoutMs: number): Promise<AttemptResult> {
+export async function sendWebhook(
+  url: string,
+  body: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<AttemptResult> {
   const startedAt = performance.now();
   const elapsed = () => Math.round(performance.now() - startedAt);
   try {
     const response = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json", "user-agent": "event-dispatcher" },
+      headers: { ...headers, "content-type": "application/json", "user-agent": "event-dispatcher" },
       body,
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),

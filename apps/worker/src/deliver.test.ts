@@ -1,8 +1,9 @@
+import { createHmac } from "node:crypto";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
 import { deliver } from "./deliver.ts";
-import { resetDatabase, seedDelivery, startReceiver, unusedUrl, type Receiver } from "./test-helpers.ts";
+import { resetDatabase, seedDelivery, startReceiver, TEST_SIGNING_SECRET, unusedUrl, type Receiver } from "./test-helpers.ts";
 
 let pool: pg.Pool;
 const receivers: Receiver[] = [];
@@ -111,6 +112,39 @@ describe("deliver", () => {
 
     expect(outcome).toMatchObject({ succeeded: false, statusCode: 302 });
     expect(target.requests).toHaveLength(0);
+  });
+
+  it("signs the webhook so the receiver can verify it with the endpoint secret", async () => {
+    const endpoint = await receiver();
+    const seeded = await seedDelivery(pool, endpoint.url);
+    const now = new Date("2026-12-08T12:00:00Z");
+
+    await deliver(pool, seeded.deliveryId, { ...options, now: () => now });
+
+    const [request] = endpoint.requests;
+    const id = request?.headers["webhook-id"];
+    const timestamp = request?.headers["webhook-timestamp"];
+    expect(id).toBe(seeded.eventId);
+    expect(timestamp).toBe(String(now.getTime() / 1000));
+    // Verified the way a receiver would, independently of signWebhook.
+    const key = Buffer.from(TEST_SIGNING_SECRET.slice("whsec_".length), "base64");
+    const expected = createHmac("sha256", key).update(`${id}.${timestamp}.${request?.body}`).digest("base64");
+    expect(request?.headers["webhook-signature"]).toBe(`v1,${expected}`);
+  });
+
+  it("keeps the webhook id across retries while the timestamp and signature change", async () => {
+    let calls = 0;
+    const endpoint = await receiver((_req, res) => res.writeHead(++calls === 1 ? 503 : 200).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    await deliver(pool, seeded.deliveryId, { ...options, now: () => new Date("2026-12-08T12:00:00Z") });
+    await deliver(pool, seeded.deliveryId, { ...options, now: () => new Date("2026-12-08T12:00:10Z") });
+
+    const [first, second] = endpoint.requests.map((request) => request.headers);
+    expect(second?.["webhook-id"]).toBe(first?.["webhook-id"]);
+    expect(first?.["webhook-timestamp"]).toBe("1796731200");
+    expect(second?.["webhook-timestamp"]).toBe("1796731210");
+    expect(second?.["webhook-signature"]).not.toBe(first?.["webhook-signature"]);
   });
 
   it("numbers attempts in order across retries", async () => {
