@@ -4,7 +4,7 @@ import pg from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { requiredEnv } from "@event-dispatcher/shared/config";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
-import { DELIVERY_REQUESTED } from "@event-dispatcher/shared/messages";
+import { DELIVERY_REQUESTED, shardRoutingKey } from "@event-dispatcher/shared/messages";
 import { publishBatch } from "./publish-batch.ts";
 import { assertTopology, deleteTopology, deliveriesTopology } from "@event-dispatcher/shared/topology";
 
@@ -24,13 +24,13 @@ async function openChannel(): Promise<amqp.ConfirmChannel> {
   return channel;
 }
 
-async function insertOutbox(count: number): Promise<string[]> {
+async function insertOutbox(count: number, routingKey = shardRoutingKey(0)): Promise<string[]> {
   const result = await pool.query<{ id: string }>(
     `INSERT INTO outbox (routing_key, payload)
      SELECT $1, jsonb_build_object('deliveryId', gen_random_uuid())
      FROM generate_series(1, $2::int)
      RETURNING id`,
-    [DELIVERY_REQUESTED, count],
+    [routingKey, count],
   );
   return result.rows.map((row) => row.id);
 }
@@ -40,12 +40,12 @@ async function pendingIds(): Promise<string[]> {
   return result.rows.map((row) => row.id);
 }
 
-// Removes every message from the test queue and returns them.
-async function drainQueue(): Promise<amqp.GetMessage[]> {
+// Removes every message from a shard queue (shard 0 by default) and returns them.
+async function drainQueue(queue = topology.shards[0]!): Promise<amqp.GetMessage[]> {
   const channel = await openChannel();
   const messages: amqp.GetMessage[] = [];
   for (;;) {
-    const message = await channel.get(topology.queue, { noAck: true });
+    const message = await channel.get(queue, { noAck: true });
     if (message === false) return messages;
     messages.push(message);
   }
@@ -68,7 +68,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await pool.query("TRUNCATE outbox RESTART IDENTITY");
-  await drainQueue();
+  for (const shard of topology.shards) await drainQueue(shard);
 });
 
 afterEach(async () => {
@@ -91,7 +91,28 @@ describe("publishBatch", () => {
     );
     expect(messages.map((message) => message.properties.messageId)).toEqual(ids);
     expect(messages.every((message) => message.properties.deliveryMode === 2)).toBe(true);
-    expect(messages.every((message) => message.fields.routingKey === DELIVERY_REQUESTED)).toBe(true);
+    expect(messages.every((message) => message.fields.routingKey === shardRoutingKey(0))).toBe(true);
+  });
+
+  it("routes each shard's routing key to that shard's queue", async () => {
+    const [toShard1] = await insertOutbox(1, shardRoutingKey(1));
+    const [toShard2] = await insertOutbox(1, shardRoutingKey(2));
+
+    await publishBatch(pool, await openChannel(), { exchange: topology.exchange, batchSize: 10 });
+
+    expect((await drainQueue(topology.shards[1])).map((message) => message.properties.messageId)).toEqual([toShard1]);
+    expect((await drainQueue(topology.shards[2])).map((message) => message.properties.messageId)).toEqual([toShard2]);
+    expect(await drainQueue(topology.shards[0])).toEqual([]);
+  });
+
+  // Outbox rows written before sharding carry the bare key. RabbitMQ confirms a message that
+  // matches no queue and drops it, so without this binding they would be lost silently.
+  it("still delivers rows with the pre-sharding routing key, through shard 0", async () => {
+    const [legacy] = await insertOutbox(1, DELIVERY_REQUESTED);
+
+    await publishBatch(pool, await openChannel(), { exchange: topology.exchange, batchSize: 10 });
+
+    expect((await drainQueue()).map((message) => message.properties.messageId)).toEqual([legacy]);
   });
 
   it("publishes at most batchSize rows, oldest first", async () => {

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { shardRoutingKey, tenantShard } from "@event-dispatcher/shared/messages";
 import { countRows, createTenant, resetDatabase, startTestApi, type TestApi } from "../test-helpers.ts";
 
 let api: TestApi;
@@ -66,7 +67,12 @@ describe("POST /events", () => {
     expect(outbox.rows).toHaveLength(2);
     expect(outbox.rows.map((row) => row.payload.deliveryId).sort()).toEqual(deliveries.rows.map((row) => row.id).sort());
     for (const row of outbox.rows) {
-      expect(row).toEqual({ routing_key: "delivery.requested", payload: { deliveryId: expect.any(String) }, published_at: null });
+      // Routed to the tenant's shard, so its backlog only competes with tenants on the same shard.
+      expect(row).toEqual({
+        routing_key: shardRoutingKey(tenantShard(tenant.id)),
+        payload: { deliveryId: expect.any(String) },
+        published_at: null,
+      });
     }
   });
 

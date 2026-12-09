@@ -1,5 +1,5 @@
 // SQL for the events feature. These run inside one transaction (see create-event.ts).
-import { DELIVERY_REQUESTED } from "@event-dispatcher/shared/messages";
+import { shardRoutingKey, tenantShard } from "@event-dispatcher/shared/messages";
 import type { Db } from "@event-dispatcher/shared/db/transaction";
 
 // Returns null when the tenant already used this idempotency key. If another transaction is
@@ -55,13 +55,14 @@ export async function insertDeliveries(
   return result.rows.map((row) => row.id);
 }
 
-// One outbox message per delivery. The message carries only the delivery id (thin message).
-export async function insertOutboxMessages(db: Db, deliveryIds: string[]): Promise<void> {
+// One outbox message per delivery. The message carries only the delivery id (thin message) and is
+// routed to the tenant's shard queue.
+export async function insertOutboxMessages(db: Db, tenantId: string, deliveryIds: string[]): Promise<void> {
   if (deliveryIds.length === 0) return;
   await db.query(
     `INSERT INTO outbox (routing_key, payload)
      SELECT $1, jsonb_build_object('deliveryId', delivery_id)
      FROM unnest($2::uuid[]) AS delivery_id`,
-    [DELIVERY_REQUESTED, deliveryIds],
+    [shardRoutingKey(tenantShard(tenantId)), deliveryIds],
   );
 }

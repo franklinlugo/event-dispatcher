@@ -10,7 +10,7 @@ const config = {
   rabbitmqUrl: requiredEnv("RABBITMQ_URL"),
   logLevel: logLevelEnv(),
   timeoutMs: 10_000,
-  prefetch: 10,
+  prefetch: 5, // per shard: 8 shards, up to 40 deliveries in flight per worker
 };
 
 const logger = createLogger(config.logLevel);
@@ -46,7 +46,7 @@ const consumer = await startConsumer({
   onFatal: () => exit("unrecoverable error while processing a delivery"),
 });
 logger.info("worker started", {
-  queue: DELIVERIES_TOPOLOGY.queue,
+  shards: DELIVERIES_TOPOLOGY.shards.length,
   prefetch: config.prefetch,
   maxAttempts: maxAttempts(DELIVERIES_TOPOLOGY),
 });

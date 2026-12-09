@@ -42,10 +42,12 @@ flowchart LR
 2. The **outbox publisher** reads unpublished outbox rows, publishes them to RabbitMQ, and marks
    them as published.
 3. Each message is one **delivery** (one event to one endpoint), so every endpoint retries
-   independently. A **delivery worker** consumes it and sends a signed HTTP POST.
+   independently. It goes to one of 8 **shard queues**, chosen by tenant, so one tenant's backlog
+   does not delay tenants on other shards. A **delivery worker** consumes every shard and sends a
+   signed HTTP POST.
 4. Every attempt is recorded (status code, latency, error).
 5. On failure, the message goes to a **retry queue** with a delay (exponential backoff + jitter)
-   and returns to the main queue when the delay expires.
+   and returns to its shard queue when the delay expires.
 6. After the maximum number of attempts, the message goes to the **dead letter queue** for
    inspection and manual replay.
 
@@ -75,7 +77,7 @@ flowchart LR
 - [x] Idempotency keys
 - [x] HMAC signatures (Standard Webhooks headers, `webhook-id` for receiver-side deduplication)
 - [x] Per-tenant rate limiting on publish (token bucket in Postgres)
-- [ ] Per-tenant isolation in delivery (one tenant's backlog must not delay the others)
+- [x] Per-tenant isolation in delivery (tenants sharded over 8 queues)
 - [ ] Redis rate limiter, to compare with the Postgres one
 - [x] Circuit breaker for failing endpoints
 
@@ -103,6 +105,19 @@ npm install
 cp .env.example .env
 npm run infra:up      # PostgreSQL on :5432, RabbitMQ on :5672, management UI on :15672
 npm run migrate       # create the tables
+```
+
+If your local broker predates the sharded queues (it has `deliveries.requested` without a shard
+number), delete the old queues once; the processes recreate the new ones on startup. Messages
+still in them are lost (their deliveries stay `pending`), so first stop the API and the
+publisher and let the old worker empty them, or `--if-empty` refuses to delete a queue that
+still holds messages:
+
+```bash
+for queue in deliveries.requested deliveries.retry.1 deliveries.retry.2 deliveries.retry.3 \
+  deliveries.retry.4 deliveries.retry.5; do
+  docker compose exec rabbitmq rabbitmqctl delete_queue --if-empty "$queue"
+done
 ```
 
 ### 2. Start the three processes
@@ -182,7 +197,8 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
   error of every attempt).
 - **Broker**: the RabbitMQ UI at [localhost:15672](http://localhost:15672) (user and password
   `dispatcher`). Make the endpoint return an error to see the message wait in
-  `deliveries.retry.1`, `.2`, and so on, and end in `deliveries.dead` after the last attempt.
+  `deliveries.wait.1`, `.2`, and so on, and end in `deliveries.dead` after the last attempt. Each
+  tenant's deliveries go through one of `deliveries.requested.0` to `.7`.
 - **Circuit breaker**: after 5 failures in a row to the same endpoint, its attempts fail at once
   with the error `circuit open` (no HTTP request) for one minute, then one trial request decides
   whether it closes. See `consecutive_failures` and `circuit_open_until` in `endpoints`.
@@ -256,6 +272,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 12 | [Idempotency keys on publish](#12-idempotency-keys-on-publish) | A client retry after a lost response creating the same event twice |
 | 13 | [Circuit breaker per endpoint](#13-circuit-breaker-per-endpoint) | One failing endpoint using up worker capacity and delaying everyone else |
 | 14 | [Token bucket rate limit in Postgres](#14-token-bucket-rate-limit-in-postgres) | One tenant flooding the API, the database, and the queues |
+| 15 | [Delivery queues sharded by tenant](#15-delivery-queues-sharded-by-tenant) | One tenant's backlog delaying every other tenant's webhooks |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -304,7 +321,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 - **Options**: auto-ack on receipt; ack after the HTTP call; ack after the attempt is stored.
 - **Decision**: the worker POSTs, stores the attempt and the delivery's new status in one
   transaction, and only then acks. A delivery already `succeeded` or `dead` is skipped, so
-  duplicate messages send nothing. A prefetch of 10 spreads messages across workers.
+  duplicate messages send nothing. A prefetch of 5 per shard spreads messages across workers.
 - **Trade-offs**: delivery is at-least-once. A crash after the POST but before storing the result
   sends the webhook twice. Receivers deduplicate with the `webhook-id` header, which is the same
   on every attempt (see decision 11).
@@ -315,10 +332,10 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   not retry together and knock the recovering endpoint over again.
 - **Options**: a `next_attempt_at` column and a poller in Postgres; the RabbitMQ delayed-message
   plugin; one wait queue with per-message TTL; one TTL queue per backoff tier.
-- **Decision**: one queue per tier (`deliveries.retry.1` to `.5`, base waits of 10 s, 1 min,
+- **Decision**: one queue per tier (`deliveries.wait.1` to `.5`, base waits of 10 s, 1 min,
   5 min, 30 min, and 2 h, so 6 attempts over about 2.5 hours). Each message carries its own
   expiration of the base wait ±20%. Nobody consumes these queues; when a message expires its
-  dead letter exchange routes it back to the main queue. The attempt number comes from Postgres,
+  dead letter exchange routes it back to its shard queue (see 15). The attempt number comes from Postgres,
   not from message headers.
 - **Trade-offs**: RabbitMQ only expires the message at the head of a queue, so a single shared
   wait queue would leave a 10 s retry stuck behind a 2 h one. Separate tiers bound that blocking
@@ -435,3 +452,26 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   without affecting other tenants, and every publish leaves a dead row version for autovacuum to
   clean up. The clock is each API instance's own; a clock behind the last
   refill gets no tokens back instead of negative ones.
+
+### 15. Delivery queues sharded by tenant
+- **Context**: with a single FIFO queue, a tenant with a million pending deliveries (a bulk
+  import, within its rate limit) makes every other tenant's webhooks wait behind them, even
+  though their endpoints are healthy. The circuit breaker does not help: nothing is failing.
+- **Options**: one queue per tenant; a fixed number of shard queues; fair scheduling in Postgres.
+- **Decision**: 8 shard queues, `deliveries.requested.0` to `.7`. The API picks the shard from a
+  hash of the tenant id when it writes the outbox row (routing key `delivery.requested.N`). Each
+  worker consumes every shard, and prefetch is per consumer, so each shard has its own slots and
+  a full shard cannot use another shard's. Retries keep their shard: the worker parks a failed
+  message through the tier's exchange with the shard's routing key, and the wait queue has no
+  dead-letter routing key, so RabbitMQ sends it back with that same key. The pre-sharding key
+  `delivery.requested` stays bound to shard 0, because RabbitMQ confirms and silently drops a
+  message that matches no queue.
+- **Trade-offs**: a queue per tenant isolates perfectly but makes the topology dynamic: queues
+  created on signup and every worker subscribing to new ones at runtime. Shards keep a fixed
+  topology, but isolation is probabilistic: tenants on the noisy tenant's shard (1 in 8) still
+  wait behind it. A worker now holds up to 40 deliveries in flight (5 per shard) instead of 10.
+  Changing the shard count moves tenants between shards, so in-flight ordering per tenant is not
+  preserved across that change (ordering was never guaranteed: retries already reorder).
+  Rolling it out needs order: the shard queues must exist before the API writes shard routing
+  keys, or the publisher publishes messages that match no queue and RabbitMQ drops them. Start
+  the new worker or publisher (which declare the topology) before the new API.

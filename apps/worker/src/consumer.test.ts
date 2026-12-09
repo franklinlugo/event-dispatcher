@@ -5,13 +5,15 @@ import pg from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { requiredEnv } from "@event-dispatcher/shared/config";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
+import { shardRoutingKey } from "@event-dispatcher/shared/messages";
 import { assertTopology, deleteTopology, deliveriesTopology, type Topology } from "@event-dispatcher/shared/topology";
 import { startConsumer } from "./consumer.ts";
-import { recordingLogger, resetDatabase, seedDelivery, startReceiver, type Receiver } from "./test-helpers.ts";
+import { addDelivery, recordingLogger, resetDatabase, seedDelivery, startReceiver, type Receiver } from "./test-helpers.ts";
 
 // Each run uses its own exchange and queues, so tests never touch the development broker state.
 // Retry waits are milliseconds long so the full retry cycle runs inside one test.
-const topology = deliveriesTopology(`test.deliveries.${randomUUID()}`, [50, 100]); // 3 attempts
+const topology = deliveriesTopology(`test.deliveries.${randomUUID()}`, [50, 100], 2); // 3 attempts, 2 shards
+const [shard0, shard1] = topology.shards as [string, string];
 
 let pool: pg.Pool;
 let connection: amqp.ChannelModel;
@@ -24,8 +26,8 @@ async function openChannel(): Promise<amqp.ConfirmChannel> {
   return opened;
 }
 
-function send(content: string): void {
-  channel.sendToQueue(topology.queue, Buffer.from(content), { persistent: true });
+function send(content: string, queue: string = shard0): void {
+  channel.sendToQueue(queue, Buffer.from(content), { persistent: true });
 }
 
 // Removes and returns every message in a queue.
@@ -47,14 +49,16 @@ async function closeConsumerChannel(): Promise<void> {
   await channel.close().catch(() => {});
 }
 
-function start(options: { onFatal?: (error: unknown) => void; topology?: Topology; random?: () => number } = {}) {
+function start(
+  options: { onFatal?: (error: unknown) => void; topology?: Topology; random?: () => number; timeoutMs?: number } = {},
+) {
   const { entries, logger } = recordingLogger();
   const consumer = startConsumer({
     pool,
     channel,
     topology: options.topology ?? topology,
     logger,
-    timeoutMs: 200,
+    timeoutMs: options.timeoutMs ?? 200,
     prefetch: 10,
     random: options.random ?? Math.random,
     onFatal: options.onFatal ?? (() => {}),
@@ -93,7 +97,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await resetDatabase(pool);
-  for (const queue of [topology.queue, topology.deadLetterQueue, ...topology.retries.map((tier) => tier.queue)]) {
+  for (const queue of [...topology.shards, topology.deadLetterQueue, ...topology.retries.map((tier) => tier.queue)]) {
     await drain(queue);
   }
   endpoint = await startReceiver();
@@ -116,7 +120,7 @@ describe("delivery consumer", () => {
     await (await consumer).stop();
     await closeConsumerChannel();
     expect(endpoint.requests).toHaveLength(1);
-    expect(await drain(topology.queue)).toHaveLength(0);
+    expect(await drain(shard0)).toHaveLength(0);
   });
 
   it("retries a failed delivery through the retry queue, including 4xx responses", async () => {
@@ -132,7 +136,7 @@ describe("delivery consumer", () => {
     );
     await (await consumer).stop();
     await closeConsumerChannel();
-    expect(await drain(topology.queue)).toHaveLength(0);
+    expect(await drain(shard0)).toHaveLength(0);
     expect(await drain(topology.deadLetterQueue)).toHaveLength(0);
   });
 
@@ -146,7 +150,7 @@ describe("delivery consumer", () => {
       const seeded = await seedDelivery(pool, endpoint.url);
       const { consumer } = start({ topology: slow, random: () => 0 });
 
-      channel.sendToQueue(slow.queue, Buffer.from(JSON.stringify({ deliveryId: seeded.deliveryId })));
+      channel.sendToQueue(slow.shards[1]!, Buffer.from(JSON.stringify({ deliveryId: seeded.deliveryId })));
 
       await vi.waitFor(async () => expect(await deliveryState(seeded.deliveryId)).toMatchObject({ attempt_count: 1 }));
       await (await consumer).stop();
@@ -154,6 +158,8 @@ describe("delivery consumer", () => {
       const [parked] = await drain(slow.retries[0]!.queue);
       expect(JSON.parse(parked!.content.toString())).toEqual({ deliveryId: seeded.deliveryId });
       expect(parked!.properties.expiration).toBe("48000"); // 60 s base, random() = 0 → 20% less
+      // Parked with its shard's routing key, which the wait queue keeps when the message expires.
+      expect(parked!.fields.routingKey).toBe(shardRoutingKey(1));
       expect(parked!.properties.deliveryMode).toBe(2); // persistent
       expect(await drain(slow.retries[1]!.queue)).toHaveLength(0);
     } finally {
@@ -177,8 +183,8 @@ describe("delivery consumer", () => {
     const dead = await drain(topology.deadLetterQueue);
     expect(dead).toHaveLength(1);
     expect(JSON.parse(dead[0]!.content.toString())).toEqual({ deliveryId: seeded.deliveryId });
-    expect(dead[0]!.properties.headers?.["x-death"]?.[0]).toMatchObject({ reason: "rejected", queue: topology.queue });
-    expect(await drain(topology.queue)).toHaveLength(0);
+    expect(dead[0]!.properties.headers?.["x-death"]?.[0]).toMatchObject({ reason: "rejected", queue: shard0 });
+    expect(await drain(shard0)).toHaveLength(0);
     expect(endpoint.requests).toHaveLength(3);
   });
 
@@ -195,7 +201,7 @@ describe("delivery consumer", () => {
     await (await consumer).stop();
     await closeConsumerChannel();
     expect(endpoint.requests).toHaveLength(0);
-    expect(await drain(topology.queue)).toHaveLength(0);
+    expect(await drain(shard0)).toHaveLength(0);
     expect((await drain(topology.deadLetterQueue)).map((message) => message.content.toString())).toEqual([content]);
   });
 
@@ -216,12 +222,61 @@ describe("delivery consumer", () => {
       await vi.waitFor(() => expect(onFatal).toHaveBeenCalledTimes(1));
       expect(endpoint.requests).toHaveLength(1); // the POST happened, but its result was not stored
       await closeConsumerChannel();
-      const left = await drain(topology.queue);
+      const left = await drain(shard0);
       expect(left).toHaveLength(1);
       expect(left[0]?.fields.redelivered).toBe(true);
       expect(await deliveryState(seeded.deliveryId)).toEqual({ status: "pending", attempt_count: 0, statusCodes: [] });
     } finally {
       await pool.query("DROP TRIGGER fail_attempt_insert ON delivery_attempts; DROP FUNCTION fail_attempt_insert();");
+    }
+  });
+
+  it("returns a retried message to the shard it came from", async () => {
+    let calls = 0;
+    await useReceiver((_req, res) => res.writeHead(++calls === 1 ? 500 : 200).end());
+    const seeded = await seedDelivery(pool, endpoint.url);
+    const { entries, consumer } = start();
+
+    send(JSON.stringify({ deliveryId: seeded.deliveryId }), shard1);
+
+    await vi.waitFor(async () =>
+      expect(await deliveryState(seeded.deliveryId)).toEqual({ status: "succeeded", attempt_count: 2, statusCodes: [500, 200] }),
+    );
+    await (await consumer).stop();
+    const attempts = entries.filter((entry) => entry.context["deliveryId"] === seeded.deliveryId && "attempt" in entry.context);
+    expect(attempts.map((entry) => [entry.context["attempt"], entry.context["shard"]])).toEqual([
+      [1, 1],
+      [2, 1],
+    ]);
+  });
+
+  // The noisy neighbor: tenant A has a backlog on shard 0 behind a slow endpoint (300 ms per
+  // response). Tenant B's single event is on shard 1. Shard 1 has its own prefetch slots, so B is
+  // delivered before even the first of A's responses arrives: no attempt of A is recorded yet.
+  // On a shared queue B would sit behind A's backlog and A would have attempts recorded first.
+  it("delivers another shard's message while one shard has a backlog", async () => {
+    const slow = await startReceiver((_req, res) => setTimeout(() => res.writeHead(200).end(), 300));
+    try {
+      const first = await seedDelivery(pool, slow.url);
+      const backlog = [first, ...(await Promise.all(Array.from({ length: 29 }, () => addDelivery(pool, first))))];
+      const quiet = await seedDelivery(pool, endpoint.url);
+      for (const delivery of backlog) send(JSON.stringify({ deliveryId: delivery.deliveryId }), shard0);
+      send(JSON.stringify({ deliveryId: quiet.deliveryId }), shard1);
+
+      // A timeout well above the slow endpoint's delay: A's deliveries succeed, they never time out.
+      const { consumer } = start({ timeoutMs: 5000 });
+
+      await vi.waitFor(async () => expect(await deliveryState(quiet.deliveryId)).toMatchObject({ status: "succeeded" }));
+      const attemptsOfA = await pool.query<{ count: string }>(
+        "SELECT count(*) FROM delivery_attempts WHERE delivery_id = ANY($1)",
+        [backlog.map((delivery) => delivery.deliveryId)],
+      );
+      expect(Number(attemptsOfA.rows[0]?.count)).toBe(0);
+      await (await consumer).stop();
+      // Sanity check that A's endpoint works: its deliveries do succeed, they just come later.
+      await vi.waitFor(async () => expect(await deliveryState(first.deliveryId)).toMatchObject({ status: "succeeded" }));
+    } finally {
+      await slow.close();
     }
   });
 });

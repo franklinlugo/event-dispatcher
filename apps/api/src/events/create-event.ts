@@ -30,7 +30,7 @@ export async function createEvent(
     const event = await insertEvent(client, input);
     if (event) {
       const deliveryIds = await insertDeliveries(client, { tenantId: input.tenantId, eventId: event.id, type: input.type });
-      await insertOutboxMessages(client, deliveryIds);
+      await insertOutboxMessages(client, input.tenantId, deliveryIds);
       return {
         outcome: "created",
         event: { id: event.id, type: input.type, createdAt: event.createdAt, deliveries: deliveryIds.length },
