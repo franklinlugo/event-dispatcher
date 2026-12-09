@@ -17,6 +17,8 @@ export interface LogEntry {
 export interface TestApi {
   pool: pg.Pool;
   logs: LogEntry[];
+  // The app's clock: real time while `now` is null; set it to freeze or move time in a test.
+  clock: { now: Date | null };
   request(
     path: string,
     init?: { apiKey?: string; method?: string; body?: unknown; headers?: Record<string, string> },
@@ -34,13 +36,15 @@ export async function startTestApi(): Promise<TestApi> {
     };
   const logger: Logger = { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") };
 
-  const server: Server = createApp({ pool, logger }).listen(0);
+  const clock: TestApi["clock"] = { now: null };
+  const server: Server = createApp({ pool, logger, now: () => clock.now ?? new Date() }).listen(0);
   await new Promise<void>((resolve) => server.once("listening", () => resolve()));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   return {
     pool,
     logs,
+    clock,
     request(path, init = {}) {
       const headers: Record<string, string> = { "content-type": "application/json", ...init.headers };
       if (init.apiKey) headers["authorization"] = `Bearer ${init.apiKey}`;

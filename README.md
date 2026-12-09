@@ -74,7 +74,9 @@ flowchart LR
 ### Phase 2: Robustness
 - [x] Idempotency keys
 - [x] HMAC signatures (Standard Webhooks headers, `webhook-id` for receiver-side deduplication)
-- [ ] Per-tenant isolation and rate limiting
+- [x] Per-tenant rate limiting on publish (token bucket in Postgres)
+- [ ] Per-tenant isolation in delivery (one tenant's backlog must not delay the others)
+- [ ] Redis rate limiter, to compare with the Postgres one
 - [x] Circuit breaker for failing endpoints
 
 ### Phase 3: Streaming
@@ -153,6 +155,9 @@ curl -sS -i -X POST localhost:3000/events \
 
 Keys are 1 to 255 characters, scoped to your tenant, and never expire: never reuse one for a
 different event. Reusing a key with a different type or payload returns `422`.
+
+Publishing is rate limited per tenant: bursts of up to 100 requests, 50 per second sustained.
+Over the limit the API answers `429` with a `Retry-After` header in seconds.
 
 Within a second or two the request arrives at the endpoint with this body:
 
@@ -250,6 +255,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 11 | [Standard Webhooks signatures](#11-standard-webhooks-signatures) | Forged, altered, replayed, or duplicated webhooks at the receiver |
 | 12 | [Idempotency keys on publish](#12-idempotency-keys-on-publish) | A client retry after a lost response creating the same event twice |
 | 13 | [Circuit breaker per endpoint](#13-circuit-breaker-per-endpoint) | One failing endpoint using up worker capacity and delaying everyone else |
+| 14 | [Token bucket rate limit in Postgres](#14-token-bucket-rate-limit-in-postgres) | One tenant flooding the API, the database, and the queues |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -409,3 +415,23 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   attempts all land on an open circuit dies on the same schedule as before: the breaker saves
   capacity, it does not extend the retry window. A delivery whose attempt lands in the cooldown
   right after the receiver recovered loses that attempt, which can make its last one fail.
+
+### 14. Token bucket rate limit in Postgres
+- **Context**: every tenant shares the API, Postgres, the outbox, and the queues. One tenant with
+  a client stuck in a loop can fill all of them and slow everyone else down.
+- **Options**: fixed window counters; a token bucket. State in each API instance's memory, in
+  Redis, or in Postgres.
+- **Decision**: a token bucket per tenant (100 tokens, refilled at 50 per second) on
+  `POST /events`, stored on `tenants`. One conditional `UPDATE` refills the bucket for the time
+  elapsed, spends a token, and matches only if one is left; otherwise the API answers `429` with
+  `Retry-After`. The limit is checked before the body is validated, so requests with an invalid
+  body count too (malformed JSON is rejected earlier, by the JSON parser). Idempotent replays also
+  spend a token.
+- **Trade-offs**: a fixed window allows twice the limit around the window edge; a token bucket
+  allows controlled bursts and caps the average. In-memory state is free but multiplies the limit
+  by the number of API instances and resets on restart. Redis is the usual choice (fast, built
+  for counters) but is a new dependency; it is on the roadmap to compare. In Postgres, each
+  request locks its tenant's row for a moment, so one tenant's requests queue behind each other
+  without affecting other tenants, and every publish leaves a dead row version for autovacuum to
+  clean up. The clock is each API instance's own; a clock behind the last
+  refill gets no tokens back instead of negative ones.
