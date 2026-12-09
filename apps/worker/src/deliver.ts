@@ -7,7 +7,11 @@
 // Every failed attempt is retryable: network errors, timeouts and any non-2xx, 4xx included.
 // A receiver's 404 or 401 is often a deploy or a config change in progress, and giving up on the
 // first attempt would lose an event that a retry minutes later would deliver.
+//
+// An endpoint whose circuit is open is not called: the attempt fails at once (see
+// circuit-breaker.ts).
 import type pg from "pg";
+import { CIRCUIT_FAILURE_THRESHOLD, CIRCUIT_OPEN_ERROR, circuitReopensAt, mayCallEndpoint } from "./circuit-breaker.ts";
 import { loadDelivery, recordAttempt, type DeliveryStatus } from "./queries.ts";
 import { sendWebhook, type AttemptResult } from "./send-webhook.ts";
 import { signWebhook } from "./signature.ts";
@@ -32,10 +36,17 @@ export async function deliver(
   if (delivery.status === "succeeded") return { kind: "skipped", reason: "already_succeeded" };
   if (delivery.status === "dead") return { kind: "skipped", reason: "dead" };
 
+  const now = options.now?.() ?? new Date();
+  const endpoint = { id: delivery.endpointId, circuitOpenUntil: delivery.circuitOpenUntil };
+  if (!(await mayCallEndpoint(pool, endpoint, now))) {
+    const attempt: AttemptResult = { succeeded: false, statusCode: null, durationMs: 0, error: CIRCUIT_OPEN_ERROR };
+    const { attemptNumber, status } = await recordAttempt(pool, deliveryId, attempt, options.maxAttempts, null);
+    return { kind: "attempted", attemptNumber, status, eventId: delivery.eventId, tenantId: delivery.tenantId, ...attempt };
+  }
+
   // Standard Webhooks: the body carries the event time; the headers carry the attempt time and
   // a signature over the exact body string sent.
   const body = JSON.stringify({ type: delivery.type, timestamp: delivery.createdAt.toISOString(), data: delivery.payload });
-  const now = options.now?.() ?? new Date();
   const headers = signWebhook({
     id: delivery.eventId,
     timestamp: Math.floor(now.getTime() / 1000),
@@ -43,6 +54,10 @@ export async function deliver(
     secret: delivery.secret,
   });
   const attempt = await sendWebhook(delivery.url, body, headers, options.timeoutMs);
-  const { attemptNumber, status } = await recordAttempt(pool, deliveryId, attempt, options.maxAttempts);
+  const { attemptNumber, status } = await recordAttempt(pool, deliveryId, attempt, options.maxAttempts, {
+    endpointId: delivery.endpointId,
+    failureThreshold: CIRCUIT_FAILURE_THRESHOLD,
+    reopensAt: circuitReopensAt(now),
+  });
   return { kind: "attempted", attemptNumber, status, eventId: delivery.eventId, tenantId: delivery.tenantId, ...attempt };
 }

@@ -12,6 +12,7 @@ export interface SeededDelivery {
   deliveryId: string;
   eventId: string;
   tenantId: string;
+  endpointId: string;
 }
 
 // Inserts a tenant, an endpoint pointing at `url`, an event, and one pending delivery.
@@ -25,16 +26,33 @@ export async function seedDelivery(pool: pg.Pool, url: string): Promise<SeededDe
     "INSERT INTO endpoints (tenant_id, url, secret, event_types) VALUES ($1, $2, $3, '{order.paid}') RETURNING id",
     [tenantId, url, TEST_SIGNING_SECRET],
   );
+  return addDelivery(pool, { tenantId, endpointId: endpoint.rows[0]!.id });
+}
+
+// Inserts another event and its pending delivery for an existing endpoint.
+export async function addDelivery(
+  pool: pg.Pool,
+  target: { tenantId: string; endpointId: string },
+): Promise<SeededDelivery> {
   const event = await pool.query<{ id: string }>(
     `INSERT INTO events (tenant_id, type, payload) VALUES ($1, 'order.paid', '{"orderId": 42}') RETURNING id`,
-    [tenantId],
+    [target.tenantId],
   );
-  const eventId = event.rows[0]!.id;
+  const eventId = event.rows[0]!.id; // INSERT ... RETURNING always returns the row
   const delivery = await pool.query<{ id: string }>(
     "INSERT INTO deliveries (event_id, endpoint_id) VALUES ($1, $2) RETURNING id",
-    [eventId, endpoint.rows[0]!.id],
+    [eventId, target.endpointId],
   );
-  return { deliveryId: delivery.rows[0]!.id, eventId, tenantId };
+  return { deliveryId: delivery.rows[0]!.id, eventId, tenantId: target.tenantId, endpointId: target.endpointId };
+}
+
+// Inserts another endpoint for an existing tenant.
+export async function addEndpoint(pool: pg.Pool, tenantId: string, url: string): Promise<string> {
+  const endpoint = await pool.query<{ id: string }>(
+    "INSERT INTO endpoints (tenant_id, url, secret, event_types) VALUES ($1, $2, $3, '{order.paid}') RETURNING id",
+    [tenantId, url, TEST_SIGNING_SECRET],
+  );
+  return endpoint.rows[0]!.id;
 }
 
 export async function resetDatabase(pool: pg.Pool): Promise<void> {

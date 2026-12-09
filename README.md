@@ -75,7 +75,7 @@ flowchart LR
 - [x] Idempotency keys
 - [x] HMAC signatures (Standard Webhooks headers, `webhook-id` for receiver-side deduplication)
 - [ ] Per-tenant isolation and rate limiting
-- [ ] Circuit breaker for failing endpoints
+- [x] Circuit breaker for failing endpoints
 
 ### Phase 3: Streaming
 - [ ] Delivery results stream on Kafka/Redpanda
@@ -178,6 +178,9 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
 - **Broker**: the RabbitMQ UI at [localhost:15672](http://localhost:15672) (user and password
   `dispatcher`). Make the endpoint return an error to see the message wait in
   `deliveries.retry.1`, `.2`, and so on, and end in `deliveries.dead` after the last attempt.
+- **Circuit breaker**: after 5 failures in a row to the same endpoint, its attempts fail at once
+  with the error `circuit open` (no HTTP request) for one minute, then one trial request decides
+  whether it closes. See `consecutive_failures` and `circuit_open_until` in `endpoints`.
 
 ### 5. Run the tests
 
@@ -246,6 +249,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 10 | [Integration tests against real infrastructure](#10-integration-tests-against-real-infrastructure) | Tests that pass while the reliability guarantees are broken |
 | 11 | [Standard Webhooks signatures](#11-standard-webhooks-signatures) | Forged, altered, replayed, or duplicated webhooks at the receiver |
 | 12 | [Idempotency keys on publish](#12-idempotency-keys-on-publish) | A client retry after a lost response creating the same event twice |
+| 13 | [Circuit breaker per endpoint](#13-circuit-breaker-per-endpoint) | One failing endpoint using up worker capacity and delaying everyone else |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -386,3 +390,22 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   and both insert (a test forces that overlap with a slow insert trigger and fails if it happens).
   Storing the key on `events` means keys never expire and each one can be used once, forever;
   expiring keys would need a separate table and a cleanup job, which is not worth it yet.
+
+### 13. Circuit breaker per endpoint
+- **Context**: an endpoint that is down or hangs makes every attempt wait for the 10 s timeout.
+  Those attempts hold worker slots (prefetch), so deliveries to healthy endpoints wait behind
+  them, and we keep loading a receiver that is trying to recover.
+- **Options**: breaker state in each worker's memory; in Redis; in Postgres. When the circuit is
+  open: put the delivery back without counting an attempt, or count a failed attempt.
+- **Decision**: state in Postgres, on `endpoints`, shared by all workers. After 5 consecutive
+  failures the circuit opens for 1 minute: attempts fail at once with `circuit open`, are
+  recorded, and retried on the normal schedule. When the minute is over, a conditional `UPDATE`
+  lets exactly one worker send a trial request; success closes the circuit, failure opens it
+  again. Healthy traffic does not write to the endpoint row (the reset `UPDATE` matches nothing).
+- **Trade-offs**: in-memory state is free but each worker learns separately (4 workers, 4 times
+  the failures) and forgets on restart; Redis would add a dependency for something Postgres
+  already does. Counting the skipped attempt keeps retries bounded: putting it back uncounted
+  would loop forever while an endpoint stays down for days. The cost is that a delivery whose
+  attempts all land on an open circuit dies on the same schedule as before: the breaker saves
+  capacity, it does not extend the retry window. A delivery whose attempt lands in the cooldown
+  right after the receiver recovered loses that attempt, which can make its last one fail.
