@@ -17,7 +17,10 @@ export interface LogEntry {
 export interface TestApi {
   pool: pg.Pool;
   logs: LogEntry[];
-  request(path: string, init?: { apiKey?: string; method?: string; body?: unknown }): Promise<Response>;
+  request(
+    path: string,
+    init?: { apiKey?: string; method?: string; body?: unknown; headers?: Record<string, string> },
+  ): Promise<Response>;
   close(): Promise<void>;
 }
 
@@ -39,7 +42,7 @@ export async function startTestApi(): Promise<TestApi> {
     pool,
     logs,
     request(path, init = {}) {
-      const headers: Record<string, string> = { "content-type": "application/json" };
+      const headers: Record<string, string> = { "content-type": "application/json", ...init.headers };
       if (init.apiKey) headers["authorization"] = `Bearer ${init.apiKey}`;
       // Strings are sent as-is so tests can send malformed JSON; anything else is serialized.
       const body = init.body === undefined ? null : typeof init.body === "string" ? init.body : JSON.stringify(init.body);

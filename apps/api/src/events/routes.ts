@@ -10,6 +10,12 @@ const createEventBody = z.object({
   payload: z.record(z.string(), z.unknown()),
 });
 
+// Optional. A client that sends the same key again gets the original event back instead of a
+// duplicate. Keys are scoped to the tenant and never expire.
+const idempotencyKeyHeader = z.object({
+  "idempotency-key": z.string().min(1).max(255).optional(),
+});
+
 export function eventsRouter(pool: pg.Pool, logger: Logger): Router {
   const router = Router();
 
@@ -20,9 +26,32 @@ export function eventsRouter(pool: pg.Pool, logger: Logger): Router {
       return;
     }
 
+    const headers = idempotencyKeyHeader.safeParse({ "idempotency-key": req.get("idempotency-key") });
+    if (!headers.success) {
+      sendInvalidRequest(res, headers.error);
+      return;
+    }
+
     const tenantId = res.locals.tenantId;
-    const event = await createEvent(pool, { tenantId, ...parsed.data });
-    logger.info("event accepted", { tenantId, eventId: event.id, type: event.type, deliveries: event.deliveries });
+    const result = await createEvent(pool, {
+      tenantId,
+      ...parsed.data,
+      idempotencyKey: headers.data["idempotency-key"] ?? null,
+    });
+
+    if (result.outcome === "keyReused") {
+      logger.warn("idempotency key reused with a different request", { tenantId, eventId: result.existingEventId });
+      res.status(422).json({ error: "idempotency_key_reused" });
+      return;
+    }
+
+    const { event } = result;
+    if (result.outcome === "replayed") {
+      logger.info("event replayed", { tenantId, eventId: event.id });
+      res.set("Idempotent-Replayed", "true");
+    } else {
+      logger.info("event accepted", { tenantId, eventId: event.id, type: event.type, deliveries: event.deliveries });
+    }
     // 202, not 201: the event is stored and queued for delivery, not delivered yet.
     res.status(202).json(event);
   });

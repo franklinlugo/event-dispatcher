@@ -144,3 +144,137 @@ describe("POST /events", () => {
     }
   });
 });
+
+describe("POST /events with an Idempotency-Key", () => {
+  const key = "order-987-paid";
+
+  async function postEvent(apiKey: string, body: unknown, idempotencyKey?: string): Promise<Response> {
+    const headers: Record<string, string> = idempotencyKey === undefined ? {} : { "idempotency-key": idempotencyKey };
+    return api.request("/events", { method: "POST", body, apiKey, headers });
+  }
+
+  it("creates the event once and replays the same response for a retry", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+    await createEndpoint(tenant.id, ["order.paid"]);
+
+    const first = await postEvent(tenant.apiKey, orderPaid, key);
+    const retry = await postEvent(tenant.apiKey, orderPaid, key);
+
+    expect(first.status).toBe(202);
+    expect(first.headers.get("idempotent-replayed")).toBeNull();
+    expect(retry.status).toBe(202);
+    expect(retry.headers.get("idempotent-replayed")).toBe("true");
+    const firstBody = await first.json();
+    expect(firstBody).toMatchObject({ type: "order.paid", deliveries: 1 });
+    expect(await retry.json()).toEqual(firstBody);
+
+    expect(await countRows(api.pool, "events")).toBe(1);
+    expect(await countRows(api.pool, "deliveries")).toBe(1);
+    expect(await countRows(api.pool, "outbox")).toBe(1);
+  });
+
+  // The race: a client retries while the first request is still in flight. Without the unique
+  // index as arbiter, every request would see "key not used yet" and insert its own event.
+  // A trigger slows every event insert down so the transactions are guaranteed to overlap;
+  // without it they finish too fast to race and a naive check-then-insert would pass.
+  it("creates one event when requests with the same key arrive at the same time", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+    await createEndpoint(tenant.id, ["order.paid"]);
+    await api.pool.query(`
+      CREATE FUNCTION slow_event_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_sleep(0.2); RETURN NEW; END $$;
+      CREATE TRIGGER slow_event_insert BEFORE INSERT ON events
+        FOR EACH ROW EXECUTE FUNCTION slow_event_insert();
+    `);
+
+    try {
+      const responses = await Promise.all(Array.from({ length: 5 }, () => postEvent(tenant.apiKey, orderPaid, key)));
+
+      expect(responses.map((response) => response.status)).toEqual(Array(5).fill(202));
+      const ids = await Promise.all(responses.map(async (response) => ((await response.json()) as { id: string }).id));
+      expect(new Set(ids).size).toBe(1);
+      expect(responses.filter((response) => response.headers.get("idempotent-replayed") === "true")).toHaveLength(4);
+      expect(await countRows(api.pool, "events")).toBe(1);
+      expect(await countRows(api.pool, "deliveries")).toBe(1);
+      expect(await countRows(api.pool, "outbox")).toBe(1);
+    } finally {
+      await api.pool.query("DROP TRIGGER slow_event_insert ON events; DROP FUNCTION slow_event_insert();");
+    }
+  });
+
+  it("treats the same payload with its keys in another order as the same request", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+
+    const first = await postEvent(tenant.apiKey, { type: "order.paid", payload: { orderId: 987, amount: 15000 } }, key);
+    const retry = await postEvent(tenant.apiKey, { type: "order.paid", payload: { amount: 15000, orderId: 987 } }, key);
+
+    expect(retry.status).toBe(202);
+    expect(await retry.json()).toEqual(await first.json());
+    expect(await countRows(api.pool, "events")).toBe(1);
+  });
+
+  it.each([
+    ["another payload", { type: "order.paid", payload: { orderId: 988, amount: 15000 } }],
+    ["another type", { type: "order.refunded", payload: orderPaid.payload }],
+  ])("rejects a key reused with %s with 422 and creates nothing", async (_case, body) => {
+    const tenant = await createTenant(api.pool, "shop");
+    await createEndpoint(tenant.id, ["order.paid", "order.refunded"]);
+    await postEvent(tenant.apiKey, orderPaid, key);
+
+    const response = await postEvent(tenant.apiKey, body, key);
+
+    expect(response.status).toBe(422);
+    expect(await response.json()).toEqual({ error: "idempotency_key_reused" });
+    expect(await countRows(api.pool, "events")).toBe(1);
+    expect(await countRows(api.pool, "deliveries")).toBe(1);
+    expect(await countRows(api.pool, "outbox")).toBe(1);
+  });
+
+  it("scopes keys per tenant", async () => {
+    const shop = await createTenant(api.pool, "shop");
+    const other = await createTenant(api.pool, "other");
+
+    const first = await postEvent(shop.apiKey, orderPaid, key);
+    const second = await postEvent(other.apiKey, orderPaid, key);
+
+    expect(second.status).toBe(202);
+    expect(second.headers.get("idempotent-replayed")).toBeNull();
+    const [firstBody, secondBody] = [(await first.json()) as { id: string }, (await second.json()) as { id: string }];
+    expect(secondBody.id).not.toBe(firstBody.id);
+    const events = await api.pool.query("SELECT tenant_id FROM events ORDER BY tenant_id");
+    expect(events.rows.map((row) => row.tenant_id).sort()).toEqual([shop.id, other.id].sort());
+  });
+
+  it("creates a new event for every request without a key", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+
+    await postEvent(tenant.apiKey, orderPaid);
+    await postEvent(tenant.apiKey, orderPaid);
+
+    expect(await countRows(api.pool, "events")).toBe(2);
+  });
+
+  it.each([
+    ["an empty key", ""],
+    ["a key longer than 255 characters", "k".repeat(256)],
+  ])("rejects %s with 400 and stores nothing", async (_case, invalidKey) => {
+    const tenant = await createTenant(api.pool, "shop");
+
+    const response = await postEvent(tenant.apiKey, orderPaid, invalidKey);
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: "invalid_request",
+      details: [expect.objectContaining({ path: "idempotency-key" })],
+    });
+    expect(await countRows(api.pool, "events")).toBe(0);
+  });
+
+  it("accepts a key of exactly 255 characters", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+
+    const response = await postEvent(tenant.apiKey, orderPaid, "k".repeat(255));
+
+    expect(response.status).toBe(202);
+  });
+});

@@ -2,17 +2,40 @@
 import { DELIVERY_REQUESTED } from "@event-dispatcher/shared/messages";
 import type { Db } from "@event-dispatcher/shared/db/transaction";
 
+// Returns null when the tenant already used this idempotency key. If another transaction is
+// inserting the same key right now, Postgres makes this INSERT wait for it to commit or roll back,
+// so two concurrent requests can never both create an event.
 export async function insertEvent(
   db: Db,
-  input: { tenantId: string; type: string; payload: Record<string, unknown> },
-): Promise<{ id: string; createdAt: Date }> {
+  input: { tenantId: string; type: string; payload: Record<string, unknown>; idempotencyKey: string | null },
+): Promise<{ id: string; createdAt: Date } | null> {
   const result = await db.query<{ id: string; created_at: Date }>(
-    "INSERT INTO events (tenant_id, type, payload) VALUES ($1, $2, $3) RETURNING id, created_at",
-    [input.tenantId, input.type, input.payload],
+    `INSERT INTO events (tenant_id, type, payload, idempotency_key) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+     RETURNING id, created_at`,
+    [input.tenantId, input.type, input.payload, input.idempotencyKey],
   );
   const row = result.rows[0];
-  if (!row) throw new Error("INSERT ... RETURNING returned no row");
-  return { id: row.id, createdAt: row.created_at };
+  return row ? { id: row.id, createdAt: row.created_at } : null;
+}
+
+// The event a tenant already created with this key. `sameRequest` compares type and payload as
+// jsonb, so the order of keys in the payload does not matter.
+export async function findEventByIdempotencyKey(
+  db: Db,
+  input: { tenantId: string; idempotencyKey: string; type: string; payload: Record<string, unknown> },
+): Promise<{ id: string; type: string; createdAt: Date; deliveries: number; sameRequest: boolean } | null> {
+  const result = await db.query<{ id: string; type: string; created_at: Date; deliveries: number; same_request: boolean }>(
+    `SELECT e.id, e.type, e.created_at,
+            (SELECT count(*)::int FROM deliveries d WHERE d.event_id = e.id) AS deliveries,
+            (e.type = $3 AND e.payload = $4::jsonb) AS same_request
+     FROM events e
+     WHERE e.tenant_id = $1 AND e.idempotency_key = $2`,
+    [input.tenantId, input.idempotencyKey, input.type, input.payload],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  return { id: row.id, type: row.type, createdAt: row.created_at, deliveries: row.deliveries, sameRequest: row.same_request };
 }
 
 // Fan-out: one delivery per active endpoint of this tenant subscribed to the event type,

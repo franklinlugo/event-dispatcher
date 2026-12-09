@@ -72,7 +72,7 @@ flowchart LR
 - [x] Dead letter queue (exhausted deliveries and invalid messages)
 
 ### Phase 2: Robustness
-- [ ] Idempotency keys
+- [x] Idempotency keys
 - [x] HMAC signatures (Standard Webhooks headers, `webhook-id` for receiver-side deduplication)
 - [ ] Per-tenant isolation and rate limiting
 - [ ] Circuit breaker for failing endpoints
@@ -138,6 +138,21 @@ curl -sS -X POST localhost:3000/events \
   -H "authorization: Bearer $KEY" -H "content-type: application/json" \
   -d '{"type": "order.paid", "payload": {"orderId": 42}}'
 ```
+
+To make a publish safe to retry (for example after a timeout, when you cannot tell whether it
+was stored), send an `Idempotency-Key` header with a value you choose, unique per operation.
+Sending the same key again returns the original event, with `Idempotent-Replayed: true`, instead
+of creating a duplicate:
+
+```bash
+curl -sS -i -X POST localhost:3000/events \
+  -H "authorization: Bearer $KEY" -H "content-type: application/json" \
+  -H "idempotency-key: order-42-paid" \
+  -d '{"type": "order.paid", "payload": {"orderId": 42}}'
+```
+
+Keys are 1 to 255 characters, scoped to your tenant, and never expire: never reuse one for a
+different event. Reusing a key with a different type or payload returns `422`.
 
 Within a second or two the request arrives at the endpoint with this body:
 
@@ -230,6 +245,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 9 | [Crash-only processes](#9-crash-only-processes) | Half-broken processes that keep running after losing a dependency |
 | 10 | [Integration tests against real infrastructure](#10-integration-tests-against-real-infrastructure) | Tests that pass while the reliability guarantees are broken |
 | 11 | [Standard Webhooks signatures](#11-standard-webhooks-signatures) | Forged, altered, replayed, or duplicated webhooks at the receiver |
+| 12 | [Idempotency keys on publish](#12-idempotency-keys-on-publish) | A client retry after a lost response creating the same event twice |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -352,3 +368,21 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   signature does both. The secret is stored retrievable, not hashed, because the worker needs it
   to sign; encryption at rest is a later improvement. Following the standard costs nothing and
   lets receivers use the official verifier libraries instead of ours.
+
+### 12. Idempotency keys on publish
+- **Context**: a client publishes an event and the response is lost (timeout, dropped
+  connection). It cannot tell whether the event was stored, so it retries. Without protection the
+  retry creates a second event with its own id, so receivers get two webhooks with different
+  `webhook-id`s and cannot detect the duplicate.
+- **Options**: check whether the key exists and then insert; a separate keys table with stored
+  responses and expiry (like Stripe); a column on `events` with a unique index.
+- **Decision**: an optional `Idempotency-Key` header stored on `events`, with a unique index on
+  `(tenant_id, idempotency_key)`. The insert uses `ON CONFLICT DO NOTHING`, so the database is the
+  arbiter: a second request with the same key waits for the first transaction and then finds its
+  event. The response is rebuilt from the stored event, so a replay returns the same body, plus
+  `Idempotent-Replayed: true`. A key reused with a different type or payload returns `422`; the
+  payload is compared as `jsonb`, so key order does not matter.
+- **Trade-offs**: check-then-insert is a race: two concurrent requests both see "not used yet"
+  and both insert (a test forces that overlap with a slow insert trigger and fails if it happens).
+  Storing the key on `events` means keys never expire and each one can be used once, forever;
+  expiring keys would need a separate table and a cleanup job, which is not worth it yet.
