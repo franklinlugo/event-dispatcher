@@ -212,3 +212,82 @@ describe("deliver", () => {
     expect(outcome).toEqual({ kind: "skipped", reason: "not_found" });
   });
 });
+
+describe("deliver: result outbox", () => {
+  async function results() {
+    const result = await pool.query(
+      "SELECT topic, message_key, payload, published_at FROM result_outbox ORDER BY id",
+    );
+    return result.rows;
+  }
+
+  it("stores one result message per attempt, keyed by tenant, in the attempt's transaction", async () => {
+    const endpoint = await receiver();
+    const seeded = await seedDelivery(pool, endpoint.url);
+
+    await deliver(pool, seeded.deliveryId, options);
+
+    const [attempt] = (
+      await pool.query<{ attempted_at: Date }>("SELECT attempted_at FROM delivery_attempts WHERE delivery_id = $1", [
+        seeded.deliveryId,
+      ])
+    ).rows;
+    expect(await results()).toEqual([
+      {
+        topic: "delivery.results",
+        message_key: seeded.tenantId,
+        published_at: null,
+        payload: {
+          resultId: `${seeded.deliveryId}:1`,
+          tenantId: seeded.tenantId,
+          eventId: seeded.eventId,
+          deliveryId: seeded.deliveryId,
+          endpointId: seeded.endpointId,
+          attemptNumber: 1,
+          succeeded: true,
+          statusCode: 200,
+          durationMs: expect.any(Number),
+          error: null,
+          deliveryStatus: "succeeded",
+          attemptedAt: attempt?.attempted_at.toISOString(),
+        },
+      },
+    ]);
+  });
+
+  it("stores failed attempts too, with the delivery's new status", async () => {
+    const seeded = await seedDelivery(pool, await unusedUrl());
+
+    await deliver(pool, seeded.deliveryId, options);
+    await deliver(pool, seeded.deliveryId, options);
+    await deliver(pool, seeded.deliveryId, options);
+
+    const payloads = (await results()).map((row) => row.payload);
+    expect(payloads).toMatchObject([
+      { resultId: `${seeded.deliveryId}:1`, attemptNumber: 1, succeeded: false, statusCode: null, deliveryStatus: "retrying" },
+      { resultId: `${seeded.deliveryId}:2`, attemptNumber: 2, succeeded: false, statusCode: null, deliveryStatus: "retrying" },
+      { resultId: `${seeded.deliveryId}:3`, attemptNumber: 3, succeeded: false, statusCode: null, deliveryStatus: "dead" },
+    ]);
+    expect(payloads[0].error).toEqual(expect.any(String));
+  });
+
+  it("records neither the attempt nor the result when the result cannot be stored", async () => {
+    const endpoint = await receiver();
+    const seeded = await seedDelivery(pool, endpoint.url);
+    await pool.query(`
+      CREATE FUNCTION fail_result_outbox() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'result outbox unavailable'; END $$;
+      CREATE TRIGGER fail_result_outbox BEFORE INSERT ON result_outbox
+      FOR EACH ROW EXECUTE FUNCTION fail_result_outbox();
+    `);
+    try {
+      await expect(deliver(pool, seeded.deliveryId, options)).rejects.toThrow("result outbox unavailable");
+    } finally {
+      await pool.query("DROP TRIGGER fail_result_outbox ON result_outbox; DROP FUNCTION fail_result_outbox();");
+    }
+
+    expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "pending", attempt_count: 0 });
+    expect(await attempts(seeded.deliveryId)).toEqual([]);
+    expect(await results()).toEqual([]);
+  });
+});

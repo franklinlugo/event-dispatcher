@@ -1,6 +1,7 @@
 // SQL for the delivery worker.
 import type pg from "pg";
 import { withTransaction, type Db } from "@event-dispatcher/shared/db/transaction";
+import { DELIVERY_RESULTS_TOPIC, type DeliveryResultMessage } from "@event-dispatcher/shared/messages";
 import type { AttemptResult } from "./send-webhook.ts";
 
 export interface DeliveryToSend {
@@ -63,6 +64,8 @@ export type DeliveryStatus = DeliveryToSend["status"];
 //
 // `circuit` updates the endpoint's breaker in the same transaction. It is null for an attempt
 // that never called the endpoint (circuit open), which says nothing about the endpoint's health.
+//
+// The attempt's result message is written to the result outbox in the same transaction.
 export async function recordAttempt(
   pool: pg.Pool,
   deliveryId: string,
@@ -71,31 +74,65 @@ export async function recordAttempt(
   circuit: { endpointId: string; failureThreshold: number; reopensAt: Date } | null,
 ): Promise<{ attemptNumber: number; status: DeliveryStatus }> {
   return withTransaction(pool, async (client) => {
-    const updated = await client.query<{ attempt_count: number; status: DeliveryStatus }>(
-      `UPDATE deliveries
-       SET attempt_count = attempt_count + 1,
+    const updated = await client.query<{
+      attempt_count: number;
+      status: DeliveryStatus;
+      event_id: string;
+      endpoint_id: string;
+      tenant_id: string;
+    }>(
+      `UPDATE deliveries d
+       SET attempt_count = d.attempt_count + 1,
            status = CASE
-             WHEN status = 'succeeded' THEN status
+             WHEN d.status = 'succeeded' THEN d.status
              WHEN $2 THEN 'succeeded'
-             WHEN attempt_count + 1 >= $3 THEN 'dead'
+             WHEN d.attempt_count + 1 >= $3 THEN 'dead'
              ELSE 'retrying'
            END,
            last_attempt_at = now(),
            updated_at = now()
-       WHERE id = $1
-       RETURNING attempt_count, status`,
+       FROM events ev
+       WHERE d.id = $1 AND ev.id = d.event_id
+       RETURNING d.attempt_count, d.status, d.event_id, d.endpoint_id, ev.tenant_id`,
       [deliveryId, attempt.succeeded, maxAttempts],
     );
     const row = updated.rows[0];
     if (!row) throw new Error(`delivery ${deliveryId} disappeared while being delivered`);
-    await client.query(
+    const inserted = await client.query<{ attempted_at: Date }>(
       `INSERT INTO delivery_attempts (delivery_id, attempt_number, status_code, duration_ms, error)
-       VALUES ($1, $2, $3, $4, $5)`,
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING attempted_at`,
       [deliveryId, row.attempt_count, attempt.statusCode, attempt.durationMs, attempt.error],
     );
+    const attemptedAt = inserted.rows[0]!.attempted_at; // INSERT ... RETURNING always returns the row
     if (circuit) await updateCircuit(client, circuit, attempt.succeeded);
+    await insertResult(client, {
+      resultId: `${deliveryId}:${row.attempt_count}`,
+      tenantId: row.tenant_id,
+      eventId: row.event_id,
+      deliveryId,
+      endpointId: row.endpoint_id,
+      attemptNumber: row.attempt_count,
+      succeeded: attempt.succeeded,
+      statusCode: attempt.statusCode,
+      durationMs: attempt.durationMs,
+      error: attempt.error,
+      // pending is impossible here: the UPDATE always moves the delivery out of it.
+      deliveryStatus: row.status as DeliveryResultMessage["deliveryStatus"],
+      attemptedAt: attemptedAt.toISOString(),
+    });
     return { attemptNumber: row.attempt_count, status: row.status };
   });
+}
+
+// The result goes to the result outbox in the attempt's transaction: stored together or not at
+// all. The publisher's result relay moves it to Kafka.
+async function insertResult(db: Db, result: DeliveryResultMessage): Promise<void> {
+  await db.query("INSERT INTO result_outbox (topic, message_key, payload) VALUES ($1, $2, $3)", [
+    DELIVERY_RESULTS_TOPIC,
+    result.tenantId,
+    result,
+  ]);
 }
 
 // A success closes the circuit. The WHERE skips the write when it is already closed with no

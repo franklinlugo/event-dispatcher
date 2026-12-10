@@ -61,7 +61,7 @@ export async function startTestApi(): Promise<TestApi> {
 
 export async function resetDatabase(pool: pg.Pool): Promise<void> {
   await pool.query(
-    "TRUNCATE tenants, endpoints, events, deliveries, delivery_attempts, outbox RESTART IDENTITY CASCADE",
+    "TRUNCATE tenants, endpoints, events, deliveries, delivery_attempts, outbox, result_outbox RESTART IDENTITY CASCADE",
   );
 }
 

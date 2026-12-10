@@ -29,7 +29,8 @@ flowchart LR
     Publisher -->|publish| MQ{{RabbitMQ}}
     MQ --> Worker[Delivery worker<br/>apps/worker]
     Worker -->|signed HTTP POST| Endpoint[Subscriber endpoint]
-    Worker -->|record attempt| DB
+    Worker -->|record attempt + result outbox| DB
+    Publisher -->|relay results| Kafka{{Kafka<br/>delivery.results}}
     Worker -->|failure| Retry[Retry queues<br/>TTL + DLX]
     Retry -->|after delay| MQ
     Worker -->|max attempts reached| DLQ[Dead letter queue]
@@ -45,7 +46,9 @@ flowchart LR
    independently. It goes to one of 8 **shard queues**, chosen by tenant, so one tenant's backlog
    does not delay tenants on other shards. A **delivery worker** consumes every shard and sends a
    signed HTTP POST.
-4. Every attempt is recorded (status code, latency, error).
+4. Every attempt is recorded (status code, latency, error). In the same transaction the worker
+   writes the attempt's result to a second outbox, and the publisher relays it to the Kafka topic
+   `delivery.results`, keyed by tenant, for analytics consumers.
 5. On failure, the message goes to a **retry queue** with a delay (exponential backoff + jitter)
    and returns to its shard queue when the delay expires.
 6. After the maximum number of attempts, the message goes to the **dead letter queue** for
@@ -83,7 +86,7 @@ flowchart LR
 - [x] Circuit breaker for failing endpoints
 
 ### Phase 3: Streaming
-- [ ] Delivery results stream on Kafka/Redpanda
+- [x] Delivery results stream on Kafka (result outbox in the attempt's transaction, relayed by the publisher)
 - [ ] Metrics/analytics consumer
 
 ### Phase 4: Dashboard
@@ -491,3 +494,26 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 - **Trade-offs**: it is a native addon. Prebuilt binaries cover macOS and Linux, but an unusual
   platform would compile librdkafka from source. Its install step downloads the binary with
   `node-pre-gyp`, which pulls in `tar`, flagged by `npm audit` at install time only.
+
+### 17. Delivery results reach Kafka through a second outbox
+- **Context**: every delivery attempt is stored in Postgres, and now it must also reach Kafka for
+  analytics. Postgres and Kafka cannot commit together: publishing right after the commit loses
+  the result if the worker crashes in between, and nobody would retry it.
+- **Options**: publish to Kafka from the worker after the commit; a relay that reads
+  `delivery_attempts` and remembers the last id it published; an outbox row written in the
+  attempt's transaction.
+- **Decision**: a `result_outbox` table, written in `recordAttempt`'s transaction, relayed by a
+  second polling loop in the publisher with the same lock, send, wait, mark cycle as the RabbitMQ
+  outbox. The message key is the tenant id, so one tenant's results share a partition, and the
+  message carries the attempt's data (never the event payload or secrets), because stream
+  consumers must not query our database. The producer waits for acks from every in-sync replica,
+  is idempotent, and gives up on a batch after 30 s so a Kafka outage does not hold row locks for
+  the 5-minute default.
+- **Trade-offs**: the "last id" relay looks simpler but loses rows: identity ids are assigned at
+  insert and become visible at commit, so a transaction that took id 10 and commits after the one
+  that took id 11 lands behind the cursor and is never published. The outbox marks each row
+  instead. Delivery is at-least-once: a crash between Kafka's ack and the commit re-sends the
+  batch, so each message has a `resultId` (`deliveryId:attemptNumber`) for consumers to drop
+  duplicates. A separate table, not the RabbitMQ outbox, so an outage of one broker never blocks
+  the other's rows. Several relays keep their own batch in order but can interleave one tenant's
+  results; consumers order by `attemptNumber` and `attemptedAt`, not by arrival.

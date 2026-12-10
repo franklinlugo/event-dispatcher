@@ -15,7 +15,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await client.query(
-    "TRUNCATE tenants, endpoints, events, deliveries, delivery_attempts, outbox RESTART IDENTITY CASCADE",
+    "TRUNCATE tenants, endpoints, events, deliveries, delivery_attempts, outbox, result_outbox RESTART IDENTITY CASCADE",
   );
 });
 

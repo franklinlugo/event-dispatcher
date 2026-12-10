@@ -11,6 +11,7 @@ backoff + jitter, sends exhausted deliveries to a dead letter queue, and records
 
 Flow: `POST /events` → Postgres (`events` + `outbox`, same transaction) → outbox publisher →
 RabbitMQ → delivery worker → HTTP POST → retry (TTL queues + DLX) → DLQ after max attempts.
+Each attempt also writes a `result_outbox` row; the publisher relays it to Kafka (`delivery.results`).
 
 The project has two equal goals: **learning** (queues, reliability, distributed systems) and
 **portfolio** (README, diagrams, tests, live demo). Work in the current phase only; see the
@@ -55,7 +56,7 @@ Run from the repo root.
 | Typecheck | `npm run typecheck` | ready |
 | Test | `npm test` | ready (needs `npm run infra:up`; uses the `<db>_test` database, reset on every run) |
 | Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000) |
-| Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ; exits if the broker connection drops) |
+| Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ, exiting if that connection drops; a second loop relays `result_outbox` to the Kafka topic `delivery.results`) |
 | Dev (worker) | `npm run dev:worker` | ready (consumes the 8 shard queues `deliveries.requested.0`-`.7`, POSTs each delivery, records the attempt, then acks; failures wait in `deliveries.wait.N` and return to their shard, up to 6 attempts over ~2.5 h, then go to `deliveries.dead`; after 5 failures in a row an endpoint's circuit opens and its attempts fail without HTTP for 1 min) |
 | Create tenant | `npm run tenant:create -- "Name"` | ready (prints the API key once) |
 | Migrate | `npm run migrate` | ready (needs Postgres up; applies `packages/shared/migrations/*.sql`) |

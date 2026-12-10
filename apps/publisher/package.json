@@ -9,6 +9,7 @@
     "dev": "node --watch --env-file-if-exists=../../.env src/main.ts"
   },
   "dependencies": {
+    "@confluentinc/kafka-javascript": "^1.11.1",
     "@event-dispatcher/shared": "*",
     "amqplib": "^2.4.3",
     "pg": "^8.23.1"

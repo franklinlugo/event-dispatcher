@@ -2,9 +2,8 @@
 // consumer group keeps its own position (offset) in every partition.
 import { KafkaJS } from "@confluentinc/kafka-javascript";
 
-// Every delivery attempt result is published here (Phase 3). Messages are keyed by tenant, so one
-// tenant's results stay in one partition and keep their order.
-export const DELIVERY_RESULTS_TOPIC = "delivery.results";
+// Partitions of DELIVERY_RESULTS_TOPIC (see messages.ts). The topic name lives in messages.ts so
+// the worker can use it without loading the native Kafka client.
 export const DELIVERY_RESULTS_PARTITIONS = 8;
 
 // `brokers` is a comma-separated list, as in KAFKA_BROKERS ("host1:9092,host2:9092").

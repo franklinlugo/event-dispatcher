@@ -25,3 +25,26 @@ export function tenantShard(tenantId: string, shardCount: number = DELIVERY_SHAR
 export function shardRoutingKey(shard: number): string {
   return `${DELIVERY_REQUESTED}.${shard}`;
 }
+
+// Kafka topic with one message per delivery attempt, for analytics consumers. Unlike the
+// RabbitMQ messages these carry the data (never the event payload or secrets): consumers of the
+// stream must not query our database. The key is the tenant id, so one tenant's results land in
+// one partition, in order.
+export const DELIVERY_RESULTS_TOPIC = "delivery.results";
+
+export interface DeliveryResultMessage {
+  // `${deliveryId}:${attemptNumber}`, unique per attempt. The stream is at-least-once, so
+  // consumers drop a message whose resultId they have already processed.
+  resultId: string;
+  tenantId: string;
+  eventId: string;
+  deliveryId: string;
+  endpointId: string;
+  attemptNumber: number;
+  succeeded: boolean;
+  statusCode: number | null; // null when there was no HTTP response
+  durationMs: number;
+  error: string | null;
+  deliveryStatus: "succeeded" | "retrying" | "dead"; // the delivery's status after this attempt
+  attemptedAt: string; // ISO 8601
+}

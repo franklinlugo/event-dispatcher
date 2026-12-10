@@ -56,7 +56,7 @@ export async function addEndpoint(pool: pg.Pool, tenantId: string, url: string):
 }
 
 export async function resetDatabase(pool: pg.Pool): Promise<void> {
-  await pool.query("TRUNCATE delivery_attempts, deliveries, events, endpoints, tenants, outbox RESTART IDENTITY CASCADE");
+  await pool.query("TRUNCATE delivery_attempts, deliveries, events, endpoints, tenants, outbox, result_outbox RESTART IDENTITY CASCADE");
 }
 
 export interface ReceivedRequest {
