@@ -31,6 +31,8 @@ flowchart LR
     Worker -->|signed HTTP POST| Endpoint[Subscriber endpoint]
     Worker -->|record attempt + result outbox| DB
     Publisher -->|relay results| Kafka{{Kafka<br/>delivery.results}}
+    Kafka -->|consumer group metrics| Metrics[Metrics consumer<br/>apps/metrics]
+    Metrics -->|hourly counters| DB
     Worker -->|failure| Retry[Retry queues<br/>TTL + DLX]
     Retry -->|after delay| MQ
     Worker -->|max attempts reached| DLQ[Dead letter queue]
@@ -48,7 +50,9 @@ flowchart LR
    signed HTTP POST.
 4. Every attempt is recorded (status code, latency, error). In the same transaction the worker
    writes the attempt's result to a second outbox, and the publisher relays it to the Kafka topic
-   `delivery.results`, keyed by tenant, for analytics consumers.
+   `delivery.results`, keyed by tenant, for analytics consumers. The **metrics consumer** turns
+   them into hourly counters per endpoint (attempts, successes, failures, dead deliveries,
+   latency).
 5. On failure, the message goes to a **retry queue** with a delay (exponential backoff + jitter)
    and returns to its shard queue when the delay expires.
 6. After the maximum number of attempts, the message goes to the **dead letter queue** for
@@ -87,7 +91,7 @@ flowchart LR
 
 ### Phase 3: Streaming
 - [x] Delivery results stream on Kafka (result outbox in the attempt's transaction, relayed by the publisher)
-- [ ] Metrics/analytics consumer
+- [x] Metrics consumer (consumer group, manual offset commits, deduplicated by `resultId`)
 
 ### Phase 4: Dashboard
 - [ ] Delivery history per event
@@ -130,8 +134,9 @@ Each one in its own terminal:
 
 ```bash
 npm run dev:api        # HTTP API on :3000
-npm run dev:publisher  # moves outbox rows to RabbitMQ every second
+npm run dev:publisher  # moves outbox rows to RabbitMQ and delivery results to Kafka
 npm run dev:worker     # delivers webhooks, retries failures, sends exhausted ones to the DLQ
+npm run dev:metrics    # reads delivery results from Kafka into hourly metrics per endpoint
 ```
 
 ### 3. Send your first webhook
@@ -517,3 +522,23 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   duplicates. A separate table, not the RabbitMQ outbox, so an outage of one broker never blocks
   the other's rows. Several relays keep their own batch in order but can interleave one tenant's
   results; consumers order by `attemptNumber` and `attemptedAt`, not by arrival.
+
+### 18. Metrics consumer: commit the offset after the result is counted
+- **Context**: the metrics consumer reads `delivery.results` and keeps hourly counters per
+  endpoint. Kafka keeps messages after they are read; each consumer group stores its own offset
+  (the next message to read) per partition, so where that commit happens decides what a crash
+  costs.
+- **Options**: auto-commit (offsets committed on a timer, processed or not); commit before
+  processing (a crash loses the message); commit after processing (a crash re-reads it).
+- **Decision**: auto-commit off, offset committed after the Postgres transaction that counts the
+  result. Duplicates (re-reads after a crash, and relay re-sends, which arrive with a new offset)
+  are dropped by claiming the `resultId` in `metrics_processed_results` with `ON CONFLICT DO
+  NOTHING` in the same transaction as the counters: only the claimer counts, and a failed count
+  releases the claim. A failed message is not committed and the client reads it again; an
+  invalid one is logged and committed, so it cannot block its partition. Results are bucketed by
+  `attemptedAt`, not arrival time, so order of arrival does not matter.
+- **Trade-offs**: one Postgres transaction per message caps throughput; batching would be the
+  next step. The claims table grows with every result; rows older than the topic's retention
+  (7 days by default) can be pruned, since those messages can never be read again. Metrics live
+  in the main Postgres for simplicity; at scale they would move to an analytics store. Several
+  metrics processes share the partitions of the group, up to one process per partition (8).
