@@ -6,6 +6,7 @@
   "exports": {
     "./config": "./src/config.ts",
     "./logger": "./src/logger.ts",
+    "./kafka": "./src/kafka.ts",
     "./messages": "./src/messages.ts",
     "./topology": "./src/topology.ts",
     "./db/test-database": "./src/db/test-database.ts",
@@ -17,6 +18,7 @@
     "migrate": "node --env-file-if-exists=../../.env src/db/migrate.ts"
   },
   "dependencies": {
+    "@confluentinc/kafka-javascript": "^1.11.1",
     "amqplib": "^2.4.3",
     "pg": "^8.23.1"
   },

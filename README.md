@@ -59,9 +59,10 @@ flowchart LR
 | API | Express |
 | Database | PostgreSQL (`pg`, plain SQL migrations) |
 | Broker | RabbitMQ (`amqplib`) |
+| Stream | Kafka in KRaft mode (`@confluentinc/kafka-javascript`) |
 | Tests | Vitest |
 | Local infra | Docker Compose |
-| Later | Kafka/Redpanda, React dashboard, Prometheus/Grafana |
+| Later | React dashboard, Prometheus/Grafana |
 
 ## Roadmap
 
@@ -103,7 +104,7 @@ Requires Node.js 22.18 or later and Docker.
 ```bash
 npm install
 cp .env.example .env
-npm run infra:up      # PostgreSQL on :5432, RabbitMQ on :5672, management UI on :15672
+npm run infra:up      # PostgreSQL on :5432, RabbitMQ on :5672 (UI on :15672), Kafka on :9092
 npm run migrate       # create the tables
 ```
 
@@ -475,3 +476,18 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   Rolling it out needs order: the shard queues must exist before the API writes shard routing
   keys, or the publisher publishes messages that match no queue and RabbitMQ drops them. Start
   the new worker or publisher (which declare the topology) before the new API.
+
+### 16. Kafka client: the official Confluent library
+- **Context**: Phase 3 publishes delivery results to Kafka. The Node client has to be maintained
+  and proven in production, because the guarantees (acks, ordering per partition, offsets) live
+  inside it.
+- **Options**: `kafkajs` (pure JS, the long-time favorite, no release since February 2023);
+  `@platformatic/kafka` (pure JS, active, younger); `@confluentinc/kafka-javascript` (official,
+  active, wraps librdkafka, the C client most non-Java Kafka clients use).
+- **Decision**: `@confluentinc/kafka-javascript`, through its KafkaJS-style API. Kafka runs as a
+  single `apache/kafka` node in KRaft mode (no ZooKeeper) with automatic topic creation turned
+  off: the apps create their topics with an explicit partition count and fail fast when an
+  existing topic has a different one, since adding partitions moves keys and breaks their order.
+- **Trade-offs**: it is a native addon. Prebuilt binaries cover macOS and Linux, but an unusual
+  platform would compile librdkafka from source. Its install step downloads the binary with
+  `node-pre-gyp`, which pulls in `tar`, flagged by `npm audit` at install time only.

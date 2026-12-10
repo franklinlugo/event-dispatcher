@@ -24,7 +24,8 @@ roadmap in `README.md`.
 - RabbitMQ via `amqplib`
 - Vitest
 - Docker Compose for local infrastructure
-- Later phases: Kafka/Redpanda, React dashboard, Prometheus/Grafana
+- Kafka (KRaft, single node in dev) via `@confluentinc/kafka-javascript`
+- Later phases: React dashboard, Prometheus/Grafana
 
 ## Folder layout
 
@@ -35,7 +36,7 @@ apps/worker/      Delivery worker: consumes RabbitMQ, sends HTTP POST, records a
 packages/shared/  Shared types, config loading, logging, DB/broker helpers
 docs/             Architecture notes and design decisions
 infra/            Infra config files (e.g. Prometheus, Grafana) as they are added
-compose.yaml      Local infrastructure (Postgres, RabbitMQ); `docker compose` finds it from the root
+compose.yaml      Local infrastructure (Postgres, RabbitMQ, Kafka); `docker compose` finds it from the root
 ```
 
 Each app is a separate process that scales independently (few publishers, many workers).
@@ -52,7 +53,7 @@ Run from the repo root.
 | Stop infra | `npm run infra:down` | ready |
 | DB shell | `docker compose exec postgres psql -U dispatcher -d event_dispatcher` | ready |
 | Typecheck | `npm run typecheck` | ready |
-| Test | `npm test` | ready (needs Postgres up; uses the `<db>_test` database, reset on every run) |
+| Test | `npm test` | ready (needs `npm run infra:up`; uses the `<db>_test` database, reset on every run) |
 | Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000) |
 | Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ; exits if the broker connection drops) |
 | Dev (worker) | `npm run dev:worker` | ready (consumes the 8 shard queues `deliveries.requested.0`-`.7`, POSTs each delivery, records the attempt, then acks; failures wait in `deliveries.wait.N` and return to their shard, up to 6 attempts over ~2.5 h, then go to `deliveries.dead`; after 5 failures in a row an endpoint's circuit opens and its attempts fail without HTTP for 1 min) |
@@ -81,7 +82,7 @@ Update this table when a command is added or changes.
 
 - Vitest. Test files live next to the code: `*.test.ts`.
 - Reliability behaviors MUST have tests, not only happy paths: outbox (event and outbox row commit or roll back together), retries and backoff schedule, DLQ after max attempts, idempotency, signature verification.
-- Integration tests run against the real Postgres/RabbitMQ from `compose.yaml`, not mocks, when the behavior depends on them.
+- Integration tests run against the real Postgres/RabbitMQ/Kafka from `compose.yaml`, not mocks, when the behavior depends on them.
 - The test database is `TEST_DATABASE_URL`, or `DATABASE_URL` with `_test` appended. The Vitest global setup creates it, wipes the `public` schema, and applies migrations. It refuses names that do not end in `_test`.
 - Test files run one at a time (`fileParallelism: false`) because they share the database. Reset tables with `TRUNCATE` in `beforeEach`; do not rely on rolled-back transactions, since outbox behavior depends on real commits.
 - Tests are deterministic: inject clocks and random sources (jitter) instead of relying on real time.
