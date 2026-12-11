@@ -94,6 +94,24 @@ describe("rate limiting on POST /events", () => {
     expect(statuses.filter((status) => status === 429)).toHaveLength(extra);
   });
 
+  it("does not limit reading events", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+    await spendBurst(tenant.apiKey);
+
+    const response = await api.request("/events", { apiKey: tenant.apiKey });
+
+    expect(response.status).toBe(200);
+  });
+
+  it("does not spend publishing tokens on reads", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+    for (let i = 0; i < RATE_LIMIT_BURST; i++) {
+      expect((await api.request("/events", { apiKey: tenant.apiKey })).status).toBe(200);
+    }
+
+    expect((await post(tenant.apiKey)).status).toBe(400);
+  });
+
   it("does not limit endpoint management", async () => {
     const tenant = await createTenant(api.pool, "shop");
     await spendBurst(tenant.apiKey);

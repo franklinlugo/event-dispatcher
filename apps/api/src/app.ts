@@ -23,8 +23,8 @@ export function createApp({
   app.use(express.json({ limit: "256kb" }));
 
   app.use("/endpoints", authenticate(pool), endpointsRouter(pool));
-  // Only publishing is rate limited; endpoint management is low-volume admin traffic.
-  app.use("/events", authenticate(pool), rateLimit(pool, logger, now), eventsRouter(pool, logger));
+  // Only publishing is rate limited; reading history and managing endpoints are low-volume traffic.
+  app.use("/events", authenticate(pool), eventsRouter(pool, logger, rateLimit(pool, logger, now)));
 
   app.use((_req, res) => {
     res.status(404).json({ error: "not_found" });

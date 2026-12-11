@@ -1,9 +1,11 @@
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 import type pg from "pg";
 import { z } from "zod";
 import type { Logger } from "@event-dispatcher/shared/logger";
 import { sendInvalidRequest } from "../errors.ts";
 import { createEvent } from "./create-event.ts";
+import { decodeCursor, encodeCursor } from "./cursor.ts";
+import { findEventHistory, listEvents } from "./queries.ts";
 
 const createEventBody = z.object({
   type: z.string().trim().min(1).max(100),
@@ -16,10 +18,61 @@ const idempotencyKeyHeader = z.object({
   "idempotency-key": z.string().min(1).max(255).optional(),
 });
 
-export function eventsRouter(pool: pg.Pool, logger: Logger): Router {
+const listEventsQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  cursor: z
+    .string()
+    .optional()
+    .transform((value, ctx) => {
+      if (value === undefined) return null;
+      const cursor = decodeCursor(value);
+      if (!cursor) {
+        ctx.addIssue({ code: "custom", message: "Invalid cursor" });
+        return z.NEVER;
+      }
+      return cursor;
+    }),
+});
+
+const eventId = z.uuid();
+
+// `limitPublishing` guards POST only: reading the history must not spend the publishing budget.
+export function eventsRouter(pool: pg.Pool, logger: Logger, limitPublishing: RequestHandler): Router {
   const router = Router();
 
-  router.post("/", async (req, res) => {
+  router.get("/", async (req, res) => {
+    const query = listEventsQuery.safeParse(req.query);
+    if (!query.success) {
+      sendInvalidRequest(res, query.error);
+      return;
+    }
+    // One extra row tells whether another page exists, without a count query.
+    const rows = await listEvents(pool, {
+      tenantId: res.locals.tenantId,
+      limit: query.data.limit + 1,
+      after: query.data.cursor,
+    });
+    const page = rows.slice(0, query.data.limit);
+    const last = page.at(-1);
+    res.json({
+      data: page.map(({ id, type, createdAt }) => ({ id, type, createdAt })),
+      nextCursor: rows.length > query.data.limit && last ? encodeCursor(last.cursor) : null,
+    });
+  });
+
+  router.get("/:id", async (req, res) => {
+    // Unknown, malformed, and another tenant's ids all get the same 404, so the answer never
+    // reveals that an id exists.
+    const id = eventId.safeParse(req.params.id);
+    const history = id.success ? await findEventHistory(pool, res.locals.tenantId, id.data) : null;
+    if (!history) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    res.json(history);
+  });
+
+  router.post("/", limitPublishing, async (req, res) => {
     const parsed = createEventBody.safeParse(req.body);
     if (!parsed.success) {
       sendInvalidRequest(res, parsed.error);

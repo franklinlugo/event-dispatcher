@@ -94,7 +94,7 @@ flowchart LR
 - [x] Metrics consumer (consumer group, manual offset commits, deduplicated by `resultId`)
 
 ### Phase 4: Dashboard
-- [ ] Delivery history per event
+- [ ] Delivery history per event (API ready: `GET /events` and `GET /events/:id`; dashboard view pending)
 - [ ] Manual replay
 
 ### Phase 5: Operations
@@ -208,6 +208,13 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
   `dispatcher`). Make the endpoint return an error to see the message wait in
   `deliveries.wait.1`, `.2`, and so on, and end in `deliveries.dead` after the last attempt. Each
   tenant's deliveries go through one of `deliveries.requested.0` to `.7`.
+- **History**: `GET /events` lists your events, newest first, 50 per page; pass the `nextCursor`
+  it returns as `?cursor=` to get the next page. `GET /events/<id>` shows every delivery of that
+  event with all its attempts:
+
+  ```sh
+  curl -sS localhost:3000/events/<event id> -H "authorization: Bearer $API_KEY"
+  ```
 - **Circuit breaker**: after 5 failures in a row to the same endpoint, its attempts fail at once
   with the error `circuit open` (no HTTP request) for one minute, then one trial request decides
   whether it closes. See `consecutive_failures` and `circuit_open_until` in `endpoints`.
@@ -282,6 +289,10 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 13 | [Circuit breaker per endpoint](#13-circuit-breaker-per-endpoint) | One failing endpoint using up worker capacity and delaying everyone else |
 | 14 | [Token bucket rate limit in Postgres](#14-token-bucket-rate-limit-in-postgres) | One tenant flooding the API, the database, and the queues |
 | 15 | [Delivery queues sharded by tenant](#15-delivery-queues-sharded-by-tenant) | One tenant's backlog delaying every other tenant's webhooks |
+| 16 | [Kafka client: the official Confluent library](#16-kafka-client-the-official-confluent-library) | Building on an unmaintained client whose bugs break acks, ordering, or offsets |
+| 17 | [Delivery results reach Kafka through a second outbox](#17-delivery-results-reach-kafka-through-a-second-outbox) | Losing a result when the worker crashes between Postgres and Kafka |
+| 18 | [Metrics consumer: commit the offset after the result is counted](#18-metrics-consumer-commit-the-offset-after-the-result-is-counted) | Skipping or double counting results when the consumer crashes |
+| 19 | [Keyset pagination for the delivery history](#19-keyset-pagination-for-the-delivery-history) | Pages that repeat or skip events while new ones arrive |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -542,3 +553,20 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   (7 days by default) can be pruned, since those messages can never be read again. Metrics live
   in the main Postgres for simplicity; at scale they would move to an analytics store. Several
   metrics processes share the partitions of the group, up to one process per partition (8).
+
+### 19. Keyset pagination for the delivery history
+- **Context**: `GET /events` lists a tenant's events while new ones keep arriving, and a tenant
+  can have millions of them.
+- **Options**: `LIMIT/OFFSET` with page numbers; a keyset cursor, "the page after this event".
+- **Decision**: keyset. The cursor is the `(created_at, id)` of the last event on the page, sent
+  back opaque (base64), and the next page is `WHERE (created_at, id) < cursor`, served by the
+  `(tenant_id, created_at DESC)` index. The id breaks ties between events with the same
+  timestamp. The cursor keeps `created_at` as Postgres text with microseconds: a JavaScript
+  `Date` keeps milliseconds only, and events inside one millisecond would repeat or go missing.
+  `GET /events/:id` reads the event, its deliveries, and their attempts in three queries inside one
+  `REPEATABLE READ` snapshot, so an attempt recorded meanwhile cannot make a delivery's count
+  disagree with its list. Another tenant's event answers 404, like an unknown one, so ids leak
+  nothing. Reads are not rate limited: only `POST /events` spends the publishing budget.
+- **Trade-offs**: `OFFSET` reads and discards every skipped row (page 200 costs 200 pages), and
+  rows arriving between requests shift the pages, repeating or skipping events. Keyset costs the
+  same at any depth and never shifts, but there is no "jump to page 37", only next.
