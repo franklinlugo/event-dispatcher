@@ -40,6 +40,15 @@ export async function sendWebhook(
 function describeError(error: unknown, timeoutMs: number): string {
   if (error instanceof Error && error.name === "TimeoutError") return `timeout after ${timeoutMs}ms`;
   // fetch reports network failures as TypeError("fetch failed") with the real reason in `cause`.
-  if (error instanceof Error && error.cause instanceof Error) return error.cause.message;
+  if (error instanceof Error && error.cause instanceof Error) return describeCause(error.cause);
   return error instanceof Error ? error.message : String(error);
+}
+
+// A host with several addresses (localhost: ::1 and 127.0.0.1) is tried on each; when all fail,
+// the cause is an AggregateError with an empty message and one error per address inside.
+function describeCause(cause: Error): string {
+  if (cause instanceof AggregateError && cause.errors.length > 0) {
+    return cause.errors.map((inner) => (inner instanceof Error ? inner.message : String(inner))).join("; ");
+  }
+  return cause.message;
 }

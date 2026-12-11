@@ -103,6 +103,17 @@ describe("deliver", () => {
     expect(await deliveryRow(seeded.deliveryId)).toMatchObject({ status: "retrying" });
   });
 
+  it("records why a connection failed when the host has several addresses", async () => {
+    // localhost resolves to ::1 and 127.0.0.1; fetch tries both and reports an AggregateError
+    // whose own message is empty, with one error per address inside.
+    const seeded = await seedDelivery(pool, (await unusedUrl()).replace("127.0.0.1", "localhost"));
+
+    await deliver(pool, seeded.deliveryId, options);
+
+    const [attempt] = await attempts(seeded.deliveryId);
+    expect(attempt).toMatchObject({ status_code: null, error: expect.stringContaining("ECONNREFUSED") });
+  });
+
   it("does not follow redirects and counts them as failures", async () => {
     const target = await receiver();
     const endpoint = await receiver((_req, res) => res.writeHead(302, { location: target.url }).end());
