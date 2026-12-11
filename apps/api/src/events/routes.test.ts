@@ -124,14 +124,16 @@ describe("POST /events", () => {
 
   // The core outbox guarantee: event, deliveries and outbox messages commit or roll back together.
   // A trigger makes Postgres itself fail the outbox insert, after the event and deliveries were inserted.
-  it("writes nothing when the outbox insert fails halfway through", async () => {
+  it("writes nothing when the transaction fails at commit", async () => {
     const tenant = await createTenant(api.pool, "shop");
     await createEndpoint(tenant.id, ["order.paid"]);
+    // A deferred trigger runs at COMMIT, after every statement succeeded: an outbox row written
+    // outside the transaction would already be committed, orphaned, by then.
     await api.pool.query(`
-      CREATE FUNCTION fail_outbox_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN RAISE EXCEPTION 'simulated outbox failure'; END $$;
-      CREATE TRIGGER fail_outbox_insert BEFORE INSERT ON outbox
-        FOR EACH ROW EXECUTE FUNCTION fail_outbox_insert();
+      CREATE FUNCTION fail_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'simulated commit failure'; END $$;
+      CREATE CONSTRAINT TRIGGER fail_at_commit AFTER INSERT ON events
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_at_commit();
     `);
 
     try {
@@ -146,7 +148,7 @@ describe("POST /events", () => {
         expect.objectContaining({ level: "error", context: expect.objectContaining({ tenantId: tenant.id }) }),
       );
     } finally {
-      await api.pool.query("DROP TRIGGER fail_outbox_insert ON outbox; DROP FUNCTION fail_outbox_insert();");
+      await api.pool.query("DROP TRIGGER fail_at_commit ON events; DROP FUNCTION fail_at_commit();");
     }
   });
 });
