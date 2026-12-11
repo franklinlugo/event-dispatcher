@@ -87,3 +87,60 @@ describe("produce and consume", () => {
     }
   }, 30_000);
 });
+
+// Right after a topic is created, the broker may not know it yet: Kafka answers "unknown topic"
+// for a few milliseconds. That window cannot be forced on the real broker, so these tests use a
+// fake admin.
+describe("ensureTopic while the topic's metadata propagates", () => {
+  const unknownTopic = () =>
+    Object.assign(new Error("Broker: Unknown topic or partition"), { code: KafkaJS.ErrorCodes.ERR_UNKNOWN_TOPIC_OR_PART });
+  const fast = { retryMs: 1, timeoutMs: 100 };
+
+  // Answers every metadata request with the next entry: an error to throw, or a partition count.
+  function fakeAdmin(answers: (Error | number)[], created = true) {
+    const calls = { fetchTopicMetadata: 0 };
+    const fake = {
+      createTopics: async () => created,
+      fetchTopicMetadata: async ({ topics }: { topics: string[] }) => {
+        calls.fetchTopicMetadata++;
+        const answer = answers.length > 1 ? answers.shift() : answers[0];
+        if (answer instanceof Error) throw answer;
+        return [{ name: topics[0] ?? "", partitions: Array.from({ length: answer ?? 0 }, (_, partitionId) => ({ partitionId })) }];
+      },
+    } as unknown as KafkaJS.Admin;
+    return { fake, calls };
+  }
+
+  it("waits until a topic it just created is visible", async () => {
+    const { fake, calls } = fakeAdmin([unknownTopic(), unknownTopic(), 4]);
+
+    await expect(ensureTopic(fake, "t", 4, fast)).resolves.toBeUndefined();
+    expect(calls.fetchTopicMetadata).toBe(3);
+  });
+
+  it("waits when another process just created the topic", async () => {
+    const { fake, calls } = fakeAdmin([unknownTopic(), 0, 4], false);
+
+    await expect(ensureTopic(fake, "t", 4, fast)).resolves.toBeUndefined();
+    expect(calls.fetchTopicMetadata).toBe(3);
+  });
+
+  it("still fails fast on a partition mismatch once the topic is visible", async () => {
+    const { fake } = fakeAdmin([unknownTopic(), 2], false);
+
+    await expect(ensureTopic(fake, "t", 4, fast)).rejects.toThrow("Topic t has 2 partitions, expected 4");
+  });
+
+  it("gives up with the broker's error when the topic never becomes visible", async () => {
+    const { fake } = fakeAdmin([unknownTopic()]);
+
+    await expect(ensureTopic(fake, "t", 4, fast)).rejects.toThrow("Unknown topic or partition");
+  });
+
+  it("does not retry other errors", async () => {
+    const { fake, calls } = fakeAdmin([new Error("Broker: Not authorized"), 4]);
+
+    await expect(ensureTopic(fake, "t", 4, fast)).rejects.toThrow("Not authorized");
+    expect(calls.fetchTopicMetadata).toBe(1);
+  });
+});

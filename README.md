@@ -514,6 +514,8 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   single `apache/kafka` node in KRaft mode (no ZooKeeper) with automatic topic creation turned
   off: the apps create their topics with an explicit partition count and fail fast when an
   existing topic has a different one, since adding partitions moves keys and breaks their order.
+  Kafka confirms a new topic before every broker knows it, and this client has no
+  `waitForLeaders`, so `ensureTopic` polls the topic's metadata until it shows up (up to 5 s).
 - **Trade-offs**: it is a native addon. Prebuilt binaries cover macOS and Linux, but an unusual
   platform would compile librdkafka from source. Its install step downloads the binary with
   `node-pre-gyp`, which pulls in `tar`, flagged by `npm audit` at install time only.
