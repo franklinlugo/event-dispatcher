@@ -24,6 +24,7 @@ and a full delivery log.
 ```mermaid
 flowchart LR
     Client[Client app] -->|POST /events| API[API<br/>apps/api]
+    Dashboard[Dashboard<br/>apps/dashboard] -->|history + replay| API
     API -->|single transaction| DB[(PostgreSQL<br/>events + outbox)]
     Publisher[Outbox publisher<br/>apps/publisher] -->|poll unpublished rows| DB
     Publisher -->|publish| MQ{{RabbitMQ}}
@@ -67,9 +68,10 @@ flowchart LR
 | Database | PostgreSQL (`pg`, plain SQL migrations) |
 | Broker | RabbitMQ (`amqplib`) |
 | Stream | Kafka in KRaft mode (`@confluentinc/kafka-javascript`) |
-| Tests | Vitest |
+| Dashboard | React, Vite, TanStack Query, Tailwind CSS |
+| Tests | Vitest (Testing Library and jsdom for the dashboard) |
 | Local infra | Docker Compose |
-| Later | React dashboard, Prometheus/Grafana |
+| Later | Prometheus/Grafana |
 
 ## Roadmap
 
@@ -94,8 +96,8 @@ flowchart LR
 - [x] Metrics consumer (consumer group, manual offset commits, deduplicated by `resultId`)
 
 ### Phase 4: Dashboard
-- [ ] Delivery history per event (API ready: `GET /events` and `GET /events/:id`; dashboard view pending)
-- [ ] Manual replay (API ready: `POST /deliveries/:id/replay`; dashboard button pending)
+- [x] Delivery history per event (`GET /events`, `GET /events/:id`, and the dashboard)
+- [x] Manual replay (`POST /deliveries/:id/replay`, and a button on dead deliveries)
 
 ### Phase 5: Operations
 - [ ] Prometheus/Grafana observability
@@ -128,7 +130,7 @@ for queue in deliveries.requested deliveries.retry.1 deliveries.retry.2 deliveri
 done
 ```
 
-### 2. Start the three processes
+### 2. Start the processes
 
 Each one in its own terminal:
 
@@ -137,6 +139,7 @@ npm run dev:api        # HTTP API on :3000
 npm run dev:publisher  # moves outbox rows to RabbitMQ and delivery results to Kafka
 npm run dev:worker     # delivers webhooks, retries failures, sends exhausted ones to the DLQ
 npm run dev:metrics    # reads delivery results from Kafka into hourly metrics per endpoint
+npm run dev:dashboard  # delivery history and replay at http://localhost:5173
 ```
 
 ### 3. Send your first webhook
@@ -208,6 +211,8 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
   `dispatcher`). Make the endpoint return an error to see the message wait in
   `deliveries.wait.1`, `.2`, and so on, and end in `deliveries.dead` after the last attempt. Each
   tenant's deliveries go through one of `deliveries.requested.0` to `.7`.
+- **Dashboard**: open [localhost:5173](http://localhost:5173) and paste the tenant's API key to
+  browse its events, see every attempt, and replay dead deliveries.
 - **History**: `GET /events` lists your events, newest first, 50 per page; pass the `nextCursor`
   it returns as `?cursor=` to get the next page. `GET /events/<id>` shows every delivery of that
   event with all its attempts:
@@ -300,6 +305,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 18 | [Metrics consumer: commit the offset after the result is counted](#18-metrics-consumer-commit-the-offset-after-the-result-is-counted) | Skipping or double counting results when the consumer crashes |
 | 19 | [Keyset pagination for the delivery history](#19-keyset-pagination-for-the-delivery-history) | Pages that repeat or skip events while new ones arrive |
 | 20 | [Replay as a new delivery from Postgres](#20-replay-as-a-new-delivery-from-postgres) | A replay that collides with the original's history, or is lost or duplicated |
+| 21 | [Dashboard signs in with the tenant's API key](#21-dashboard-signs-in-with-the-tenants-api-key) | A browser-to-API setup that needs CORS or leaks the key beyond its tab |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -600,3 +606,21 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   is also why replaying a `succeeded` delivery is refused: a deduplicating receiver would ignore
   it. Not rate limited, since each dead delivery yields at most one replay. Bulk replay (every dead
   delivery of an endpoint) is left for later.
+
+### 21. Dashboard signs in with the tenant's API key
+- **Context**: the dashboard reads the history and replays deliveries through the same API, which
+  only knows tenant API keys. Proper user accounts (sign-up, passwords, sessions) are a project of
+  their own.
+- **Options**: user accounts with a session cookie; the API key in `localStorage`; the API key in
+  `sessionStorage`; the API key in memory only.
+- **Decision**: the user pastes the API key and it stays in `sessionStorage`: it survives a reload,
+  disappears when the tab closes, and is not shared with other tabs. A 401 clears it and asks
+  again. The browser calls `/api` on the dashboard's own origin and the Vite dev server forwards
+  it to the API (in production, the reverse proxy that serves the dashboard), so the API needs no
+  CORS. TanStack Query handles caching, pagination (`useInfiniteQuery` over the cursor), and
+  refetching the event after a replay; Tailwind CSS styles it. Containers fetch, presentational
+  components only render props.
+- **Trade-offs**: any script running on the page (an XSS) can read the key, and a key can publish
+  events, not only read them. A production dashboard would sign users in with an `HttpOnly`
+  session cookie and keep API keys on the server. Memory only would be safer but asks for the key
+  on every reload.

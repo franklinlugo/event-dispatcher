@@ -20,6 +20,7 @@
     "dev:publisher": "npm run dev -w @event-dispatcher/publisher",
     "dev:worker": "npm run dev -w @event-dispatcher/worker",
     "dev:metrics": "npm run dev -w @event-dispatcher/metrics",
+    "dev:dashboard": "npm run dev -w @event-dispatcher/dashboard",
     "tenant:create": "npm run tenant:create -w @event-dispatcher/api --",
     "test": "vitest run",
     "test:watch": "vitest"

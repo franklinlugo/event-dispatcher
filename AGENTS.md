@@ -27,7 +27,8 @@ roadmap in `README.md`.
 - Vitest
 - Docker Compose for local infrastructure
 - Kafka (KRaft, single node in dev) via `@confluentinc/kafka-javascript`
-- Later phases: React dashboard, Prometheus/Grafana
+- Dashboard: React, Vite, TanStack Query, Tailwind CSS (`apps/dashboard`, browser code)
+- Later phases: Prometheus/Grafana
 
 ## Folder layout
 
@@ -36,6 +37,7 @@ apps/api/         HTTP API: endpoints, events, outbox write
 apps/publisher/   Outbox publisher: polls the outbox table and publishes to RabbitMQ
 apps/worker/      Delivery worker: consumes RabbitMQ, sends HTTP POST, records attempts, retries
 apps/metrics/     Metrics consumer: reads delivery results from Kafka into hourly metrics
+apps/dashboard/   Web dashboard (React): delivery history per event and replay of dead deliveries
 packages/shared/  Shared types, config loading, logging, DB/broker helpers
 docs/             Architecture notes and design decisions
 infra/            Infra config files (e.g. Prometheus, Grafana) as they are added
@@ -56,10 +58,11 @@ Run from the repo root.
 | Stop infra | `npm run infra:down` | ready |
 | DB shell | `docker compose exec postgres psql -U dispatcher -d event_dispatcher` | ready |
 | Typecheck | `npm run typecheck` | ready |
-| Test | `npm test` | ready (needs `npm run infra:up`; uses the `<db>_test` database, reset on every run) |
+| Test | `npm test` | ready (needs `npm run infra:up`; uses the `<db>_test` database, reset on every run; Vitest projects `backend` and `dashboard`, run one with `npx vitest run --project dashboard`) |
 | Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000) |
 | Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ, exiting if that connection drops; a second loop relays `result_outbox` to the Kafka topic `delivery.results`) |
 | Dev (worker) | `npm run dev:worker` | ready (consumes the 8 shard queues `deliveries.requested.0`-`.7`, POSTs each delivery, records the attempt, then acks; failures wait in `deliveries.wait.N` and return to their shard, up to 6 attempts over ~2.5 h, then go to `deliveries.dead`; after 5 failures in a row an endpoint's circuit opens and its attempts fail without HTTP for 1 min) |
+| Dev (dashboard) | `npm run dev:dashboard` | ready (Vite on :5173; `/api` is proxied to the API on `API_PORT`; paste a tenant API key to sign in) |
 | Dev (metrics) | `npm run dev:metrics` | ready (consumer group `metrics` on `delivery.results`; counts each result once into `endpoint_metrics_hourly`, then commits its offset) |
 | Create tenant | `npm run tenant:create -- "Name"` | ready (prints the API key once) |
 | Migrate | `npm run migrate` | ready (needs Postgres up; applies `packages/shared/migrations/*.sql`) |
@@ -84,7 +87,7 @@ Update this table when a command is added or changes.
 
 ## Testing rules
 
-- Vitest. Test files live next to the code: `*.test.ts`.
+- Vitest. Test files live next to the code: `*.test.ts` (`*.test.tsx` in the dashboard). The dashboard runs in its own Vitest project with jsdom; its tests render the whole app with an injected fake `fetch`.
 - Reliability behaviors MUST have tests, not only happy paths: outbox (event and outbox row commit or roll back together), retries and backoff schedule, DLQ after max attempts, idempotency, signature verification.
 - Integration tests run against the real Postgres/RabbitMQ/Kafka from `compose.yaml`, not mocks, when the behavior depends on them.
 - The test database is `TEST_DATABASE_URL`, or `DATABASE_URL` with `_test` appended. The Vitest global setup creates it, wipes the `public` schema, and applies migrations. It refuses names that do not end in `_test`.
