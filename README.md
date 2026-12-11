@@ -55,8 +55,8 @@ flowchart LR
    latency).
 5. On failure, the message goes to a **retry queue** with a delay (exponential backoff + jitter)
    and returns to its shard queue when the delay expires.
-6. After the maximum number of attempts, the message goes to the **dead letter queue** for
-   inspection and manual replay.
+6. After the maximum number of attempts, the delivery is marked `dead` and the message goes to
+   the **dead letter queue**. `POST /deliveries/:id/replay` sends it again as a new delivery.
 
 ## Tech stack
 
@@ -95,7 +95,7 @@ flowchart LR
 
 ### Phase 4: Dashboard
 - [ ] Delivery history per event (API ready: `GET /events` and `GET /events/:id`; dashboard view pending)
-- [ ] Manual replay
+- [ ] Manual replay (API ready: `POST /deliveries/:id/replay`; dashboard button pending)
 
 ### Phase 5: Operations
 - [ ] Prometheus/Grafana observability
@@ -215,6 +215,12 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
   ```sh
   curl -sS localhost:3000/events/<event id> -H "authorization: Bearer $API_KEY"
   ```
+- **Replay**: a `dead` delivery can be sent again once the receiver is fixed. It becomes a new
+  delivery with `replayOf` pointing at the dead one, and the history shows both:
+
+  ```sh
+  curl -sS -X POST localhost:3000/deliveries/<delivery id>/replay -H "authorization: Bearer $API_KEY"
+  ```
 - **Circuit breaker**: after 5 failures in a row to the same endpoint, its attempts fail at once
   with the error `circuit open` (no HTTP request) for one minute, then one trial request decides
   whether it closes. See `consecutive_failures` and `circuit_open_until` in `endpoints`.
@@ -293,6 +299,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 17 | [Delivery results reach Kafka through a second outbox](#17-delivery-results-reach-kafka-through-a-second-outbox) | Losing a result when the worker crashes between Postgres and Kafka |
 | 18 | [Metrics consumer: commit the offset after the result is counted](#18-metrics-consumer-commit-the-offset-after-the-result-is-counted) | Skipping or double counting results when the consumer crashes |
 | 19 | [Keyset pagination for the delivery history](#19-keyset-pagination-for-the-delivery-history) | Pages that repeat or skip events while new ones arrive |
+| 20 | [Replay as a new delivery from Postgres](#20-replay-as-a-new-delivery-from-postgres) | A replay that collides with the original's history, or is lost or duplicated |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -379,8 +386,8 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 - **Decision**: after the last attempt the delivery is marked `dead` in Postgres and the message
   is rejected without requeue; the main queue's DLX moves it to `deliveries.dead`, with an
   `x-death` header recording why and when. Invalid messages take the same path.
-- **Trade-offs**: one mechanism covers both cases with no extra publish. Replay from the DLQ is a
-  phase 4 feature; until then, `deliveries` and `delivery_attempts` keep the full history.
+- **Trade-offs**: one mechanism covers both cases with no extra publish. Replays start from
+  Postgres, not from the DLQ (see 20), so the DLQ is an audit trail.
 
 ### 9. Crash-only processes
 - **Context**: the publisher and the worker can lose RabbitMQ or Postgres at any moment.
@@ -570,3 +577,24 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 - **Trade-offs**: `OFFSET` reads and discards every skipped row (page 200 costs 200 pages), and
   rows arriving between requests shift the pages, repeating or skipping events. Keyset costs the
   same at any depth and never shifts, but there is no "jump to page 37", only next.
+
+### 20. Replay as a new delivery from Postgres
+- **Context**: a `dead` delivery has to be sent again once the receiver is fixed, without losing
+  its history or breaking the guarantees around it.
+- **Options**: republish the message from the DLQ; reset the dead row to `pending`; insert a new
+  delivery that points at the dead one.
+- **Decision**: `POST /deliveries/:id/replay` inserts a new delivery with `replay_of` and its outbox
+  message in one transaction, like `POST /events`. Only `dead` deliveries can be replayed (409
+  otherwise, and for an inactive endpoint), once each: `UNIQUE (replay_of)` makes a second or
+  racing request return the existing replay (200) instead of creating another, and a dead replay
+  can be replayed in turn. The fan-out guard `UNIQUE (event_id, endpoint_id)` became a partial
+  unique index on original deliveries only. The webhook keeps its `webhook-id` (the event id) and
+  goes to the endpoint's current URL and secret.
+- **Trade-offs**: the DLQ message carries only an id; the state lives in Postgres, so the replay
+  starts there. Resetting the row looks simpler but breaks twice: restarting `attempt_count`
+  collides with the original attempt numbers and with the metrics' `resultId`, and keeping it
+  marks the replay dead after one failure. Keeping the `webhook-id` means a receiver that
+  processed the original (it answered after our timeout) drops the replay as a duplicate, which
+  is also why replaying a `succeeded` delivery is refused: a deduplicating receiver would ignore
+  it. Not rate limited, since each dead delivery yields at most one replay. Bulk replay (every dead
+  delivery of an endpoint) is left for later.

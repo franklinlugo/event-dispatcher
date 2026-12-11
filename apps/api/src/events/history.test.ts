@@ -221,6 +221,7 @@ describe("GET /events/:id", () => {
           id: succeeded,
           endpointId: billing,
           url: "https://billing.example/hook",
+          replayOf: null,
           status: "succeeded",
           attemptCount: 2,
           lastAttemptAt: "2026-12-10T12:00:31.000Z",
@@ -233,6 +234,7 @@ describe("GET /events/:id", () => {
           id: dead,
           endpointId: crm,
           url: "https://crm.example/hook",
+          replayOf: null,
           status: "dead",
           attemptCount: 1,
           lastAttemptAt: "2026-12-10T12:00:01.000Z",
@@ -243,6 +245,25 @@ describe("GET /events/:id", () => {
       ]),
     });
     expect(body.deliveries).toHaveLength(2);
+  });
+
+  it("shows which delivery a replay comes from", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+    const endpoint = await insertEndpoint(tenant.id, "https://billing.example/hook");
+    const eventId = await insertEvent(tenant.id, "2026-12-10T12:00:00Z");
+    const original = await insertDelivery(eventId, endpoint, "dead", []);
+    const replay = await api.pool.query<{ id: string }>(
+      "INSERT INTO deliveries (event_id, endpoint_id, replay_of) VALUES ($1, $2, $3) RETURNING id",
+      [eventId, endpoint, original],
+    );
+
+    const response = await api.request(`/events/${eventId}`, { apiKey: tenant.apiKey });
+
+    const body = (await response.json()) as { deliveries: { id: string; replayOf: string | null }[] };
+    expect(body.deliveries.map(({ id, replayOf }) => ({ id, replayOf }))).toEqual([
+      { id: original, replayOf: null },
+      { id: replay.rows[0]?.id, replayOf: original },
+    ]);
   });
 
   it("returns a pending delivery with no attempts yet", async () => {

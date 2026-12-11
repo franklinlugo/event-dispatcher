@@ -47,7 +47,33 @@ describe("schema constraints", () => {
 
     await expect(
       client.query("INSERT INTO deliveries (event_id, endpoint_id) VALUES ($1, $2)", [eventId, endpointId]),
-    ).rejects.toMatchObject({ code: "23505", constraint: "deliveries_event_id_endpoint_id_key" });
+    ).rejects.toMatchObject({ code: "23505", constraint: "deliveries_event_id_endpoint_id_original_idx" });
+  });
+
+  it("accepts a replay of a delivery to the same endpoint", async () => {
+    const { eventId, endpointId, deliveryId } = await seedDelivery();
+
+    await client.query("INSERT INTO deliveries (event_id, endpoint_id, replay_of) VALUES ($1, $2, $3)", [
+      eventId,
+      endpointId,
+      deliveryId,
+    ]);
+
+    const count = await client.query<{ count: string }>("SELECT count(*) FROM deliveries WHERE event_id = $1", [eventId]);
+    expect(count.rows[0]?.count).toBe("2");
+  });
+
+  it("rejects a second replay of the same delivery", async () => {
+    const { eventId, endpointId, deliveryId } = await seedDelivery();
+    const insertReplay = () =>
+      client.query("INSERT INTO deliveries (event_id, endpoint_id, replay_of) VALUES ($1, $2, $3)", [
+        eventId,
+        endpointId,
+        deliveryId,
+      ]);
+
+    await insertReplay();
+    await expect(insertReplay()).rejects.toMatchObject({ code: "23505", constraint: "deliveries_replay_of_key" });
   });
 
   it("rejects an unknown delivery status", async () => {

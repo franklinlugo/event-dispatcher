@@ -2,6 +2,7 @@ import express, { type Express } from "express";
 import type pg from "pg";
 import type { Logger } from "@event-dispatcher/shared/logger";
 import { authenticate } from "./auth.ts";
+import { deliveriesRouter } from "./deliveries/routes.ts";
 import { endpointsRouter } from "./endpoints/routes.ts";
 import { errorHandler } from "./errors.ts";
 import { eventsRouter } from "./events/routes.ts";
@@ -23,6 +24,7 @@ export function createApp({
   app.use(express.json({ limit: "256kb" }));
 
   app.use("/endpoints", authenticate(pool), endpointsRouter(pool));
+  app.use("/deliveries", authenticate(pool), deliveriesRouter(pool, logger));
   // Only publishing is rate limited; reading history and managing endpoints are low-volume traffic.
   app.use("/events", authenticate(pool), eventsRouter(pool, logger, rateLimit(pool, logger, now)));
 

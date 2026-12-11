@@ -119,6 +119,7 @@ export interface EventHistory {
     id: string;
     endpointId: string;
     url: string;
+    replayOf: string | null;
     status: string;
     attemptCount: number;
     lastAttemptAt: Date | null;
@@ -145,11 +146,12 @@ export async function findEventHistory(pool: pg.Pool, tenantId: string, eventId:
       id: string;
       endpoint_id: string;
       url: string;
+      replay_of: string | null;
       status: string;
       attempt_count: number;
       last_attempt_at: Date | null;
     }>(
-      `SELECT d.id, d.endpoint_id, en.url, d.status, d.attempt_count, d.last_attempt_at
+      `SELECT d.id, d.endpoint_id, en.url, d.replay_of, d.status, d.attempt_count, d.last_attempt_at
        FROM deliveries d JOIN endpoints en ON en.id = d.endpoint_id
        WHERE d.event_id = $1
        ORDER BY d.created_at, d.id`,
@@ -192,6 +194,7 @@ export async function findEventHistory(pool: pg.Pool, tenantId: string, eventId:
         id: row.id,
         endpointId: row.endpoint_id,
         url: row.url,
+        replayOf: row.replay_of,
         status: row.status,
         attemptCount: row.attempt_count,
         lastAttemptAt: row.last_attempt_at,
