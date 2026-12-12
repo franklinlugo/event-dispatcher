@@ -1,0 +1,29 @@
+# Prometheus scrape config for local development.
+# The apps run on the host (npm run dev:*), so Prometheus reaches them through
+# host.docker.internal; RabbitMQ runs in Compose and is reached by its service name.
+global:
+  # Short so the dashboard reacts within seconds while you experiment; production often uses 15-60 s.
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+
+  - job_name: publisher
+    static_configs:
+      - targets: ["host.docker.internal:9102"]
+
+  - job_name: worker
+    static_configs:
+      - targets: ["host.docker.internal:9103"]
+
+  # RabbitMQ's built-in plugin. The default page only has totals; this family adds one series per
+  # queue (ready and unacked messages), which is what shows a backlog building up in one shard.
+  - job_name: rabbitmq
+    metrics_path: /metrics/detailed
+    params:
+      family: [queue_coarse_metrics]
+    static_configs:
+      - targets: ["rabbitmq:15692"]

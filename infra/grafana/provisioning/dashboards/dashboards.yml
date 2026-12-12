@@ -1,0 +1,10 @@
+# Loads every dashboard JSON in /var/lib/grafana/dashboards (infra/grafana/dashboards in the repo).
+# Edits made in the UI are not saved back: change the JSON file and restart Grafana.
+apiVersion: 1
+providers:
+  - name: event-dispatcher
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

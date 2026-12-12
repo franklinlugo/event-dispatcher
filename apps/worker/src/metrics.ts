@@ -7,6 +7,9 @@
 // - deliveries_dead_total: deliveries that ran out of attempts and went to the DLQ.
 //
 // Skipped deliveries (duplicates, already finished) are not attempts and are not counted.
+//
+// Every known series starts at 0. Prometheus computes rates from the increase between scrapes, so
+// a series that first appears already at 20 shows no increase and those attempts are lost to rate().
 import { Counter, Histogram, type Registry } from "prom-client";
 import { CIRCUIT_OPEN_ERROR } from "./circuit-breaker.ts";
 import type { DeliverOutcome } from "./deliver.ts";
@@ -32,6 +35,9 @@ export function workerMetrics(registry: Registry): WorkerMetrics {
     buckets: BUCKETS,
     registers: [registry],
   });
+  for (const result of ["succeeded", "failed", "circuit_open"]) attempts.inc({ result }, 0);
+  for (const result of ["succeeded", "failed"]) duration.zero({ result });
+
   const dead = new Counter({
     name: "deliveries_dead_total",
     help: "Deliveries that used all their attempts and went to the dead letter queue.",

@@ -342,7 +342,9 @@ describe("delivery consumer", () => {
 
       await vi.waitFor(() => expect(entries.some((entry) => entry.msg === "delivery skipped")).toBe(true));
       await (await consumer).stop();
-      expect(await registry.metrics()).not.toContain("webhook_attempts_total{");
+      for (const result of ["succeeded", "failed", "circuit_open"]) {
+        expect(await metricValue(registry, `webhook_attempts_total{result="${result}"}`)).toBe(0);
+      }
     });
   });
 });

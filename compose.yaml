@@ -1,4 +1,4 @@
-# Local infrastructure only. Application containers come later.
+# Local infrastructure and monitoring. Application containers come later.
 # Run from the repo root: npm run infra:up (or docker compose up -d). Reads .env from the root.
 name: event-dispatcher
 
@@ -66,7 +66,39 @@ services:
       retries: 10
       start_period: 20s
 
+  # Scrapes /metrics from the apps on the host and from RabbitMQ. UI: http://localhost:9090
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    # Docker Desktop resolves host.docker.internal on its own; on Linux this line maps it.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - rabbitmq
+
+  # Dashboards over Prometheus, provisioned from infra/grafana. http://localhost:3001
+  # Anonymous visitors can view; sign in as admin (password GRAFANA_ADMIN_PASSWORD) to explore.
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/event-dispatcher.json
+    ports:
+      - "${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
 volumes:
   postgres-data:
   rabbitmq-data:
   kafka-data:
+  prometheus-data:

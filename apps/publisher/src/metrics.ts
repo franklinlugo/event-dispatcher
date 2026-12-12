@@ -3,8 +3,10 @@
 // - outbox_pending_rows{table}: rows written but not yet published.
 // - outbox_oldest_pending_age_seconds{table}: how long the oldest of them has waited.
 //
-// A growing age is the alarm: the publisher is down, stuck, or its broker is (RabbitMQ for
-// outbox, Kafka for result_outbox). The row count alone can be high during a healthy burst.
+// A growing age is the alarm for a publisher that runs but cannot publish: its loop is stuck or
+// its broker is down (Kafka for result_outbox; a lost RabbitMQ connection makes the publisher
+// exit). The row count alone can be high during a healthy burst. A publisher that is down reports
+// nothing, so that case shows as up{job="publisher"} == 0, not here.
 //
 // If Postgres cannot be read, the backlog series are left out of that scrape and a warning is
 // logged; the rest of the page is still served. A guessed value would hide the outage, and

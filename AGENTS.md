@@ -29,7 +29,7 @@ roadmap in `README.md`.
 - Kafka (KRaft, single node in dev) via `@confluentinc/kafka-javascript`
 - Dashboard: React, Vite, TanStack Query, Tailwind CSS (`apps/dashboard`, browser code)
 - Metrics: Prometheus text format via `prom-client`; each process serves `GET /metrics` on its own port (`@event-dispatcher/shared/metrics`)
-- Later phases: Prometheus and Grafana in Compose
+- Monitoring: Prometheus and Grafana in Compose, configured in `infra/` (dashboard JSON provisioned from `infra/grafana/dashboards`)
 
 ## Folder layout
 
@@ -42,7 +42,7 @@ apps/dashboard/   Web dashboard (React): delivery history per event and replay o
 packages/shared/  Shared types, config loading, logging, DB/broker helpers
 docs/             Architecture notes and design decisions
 infra/            Infra config files (e.g. Prometheus, Grafana) as they are added
-compose.yaml      Local infrastructure (Postgres, RabbitMQ, Kafka); `docker compose` finds it from the root
+compose.yaml      Local infrastructure (Postgres, RabbitMQ, Kafka, Prometheus, Grafana); `docker compose` finds it from the root
 ```
 
 Each app is a separate process that scales independently (few publishers, many workers).
@@ -82,7 +82,7 @@ Update this table when a command is added or changes.
 - **SQL**: parameterized queries only (`$1, $2`), never string interpolation. Migrations are numbered, forward-only `.sql` files in `packages/shared/migrations/` (`0002_short_name.sql`). Never edit an applied migration; add a new one.
 - **Typecheck scripts**: a workspace gets a `typecheck` script once it has `.ts` files (an empty `src` makes `tsc` fail).
 - **Error handling**: validate input at the edges (HTTP, queue messages). Throw typed errors; never swallow errors silently. Every failed delivery attempt is retryable: network errors, timeouts, and any non-2xx response, 4xx included (a receiver's 404 or 401 is often a deploy or config change in progress). Only our own invalid input is permanent: an invalid queue message goes straight to the DLQ. Workers ack only after the outcome is persisted.
-- **Metrics**: register metrics on the registry the entry file creates and passes in, never on prom-client's global one. Labels only take a few fixed values (`result`, `route` pattern, `table`); never ids such as `tenantId` or a raw path.
+- **Metrics**: register metrics on the registry the entry file creates and passes in, never on prom-client's global one. Labels only take a few fixed values (`result`, `route` pattern, `table`); never ids such as `tenantId` or a raw path. Start series with known label values at 0, so the first increase reaches `rate()`.
 - **Logging**: structured JSON to stdout, one object per line, with a `level`, `msg`, and context ids (`tenantId`, `eventId`, `deliveryId`). Never log secrets, signing keys, or full payloads.
 - **Config**: read environment variables only through the helpers in `@event-dispatcher/shared/config`; each app builds its config once at startup in its entry file. Fail fast on missing or malformed config.
 - Prefer simple, readable code over clever abstractions.

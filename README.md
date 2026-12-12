@@ -37,6 +37,8 @@ flowchart LR
     Worker -->|failure| Retry[Retry queues<br/>TTL + DLX]
     Retry -->|after delay| MQ
     Worker -->|max attempts reached| DLQ[Dead letter queue]
+    Prometheus[(Prometheus)] -.->|scrape /metrics| API & Publisher & Worker & MQ
+    Grafana[Grafana] -.->|dashboards| Prometheus
 ```
 
 ## Delivery flow
@@ -70,9 +72,8 @@ flowchart LR
 | Stream | Kafka in KRaft mode (`@confluentinc/kafka-javascript`) |
 | Dashboard | React, Vite, TanStack Query, Tailwind CSS |
 | Tests | Vitest (Testing Library and jsdom for the dashboard) |
-| Metrics | Prometheus format (`prom-client`), one `/metrics` port per process |
+| Metrics | Prometheus (`prom-client` in each process) and Grafana |
 | Local infra | Docker Compose |
-| Later | Prometheus and Grafana in Compose |
 
 ## Roadmap
 
@@ -101,7 +102,7 @@ flowchart LR
 - [x] Manual replay (`POST /deliveries/:id/replay`, and a button on dead deliveries)
 
 ### Phase 5: Operations
-- [ ] Prometheus/Grafana observability
+- [x] Prometheus/Grafana observability
 - [ ] Chaos tests (kill workers/broker, prove no event is lost)
 - [ ] Deploy on a VPS with Docker
 
@@ -114,7 +115,8 @@ Requires Node.js 22.18 or later and Docker.
 ```bash
 npm install
 cp .env.example .env
-npm run infra:up      # PostgreSQL on :5432, RabbitMQ on :5672 (UI on :15672), Kafka on :9092
+npm run infra:up      # PostgreSQL :5432, RabbitMQ :5672 (UI :15672), Kafka :9092,
+                      # Prometheus :9090, Grafana :3001
 npm run migrate       # create the tables
 ```
 
@@ -231,6 +233,11 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
   ```sh
   curl -sS -X POST localhost:3000/deliveries/<delivery id>/replay -H "authorization: Bearer $API_KEY"
   ```
+- **Grafana**: open [localhost:3001](http://localhost:3001) for the "Event dispatcher" dashboard:
+  attempts by result, success ratio, dead deliveries, endpoint latency, messages per RabbitMQ
+  queue, outbox backlog, API traffic, and whether Prometheus can reach each process. Make an
+  endpoint fail, or stop Kafka (`docker compose stop kafka`), and watch the lines move. Prometheus
+  itself is at [localhost:9090](http://localhost:9090) (Status → Targets shows what it scrapes).
 - **Metrics**: each process serves its numbers in the Prometheus text format:
 
   ```sh
@@ -658,4 +665,10 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   Postgres. If Postgres cannot be read, the backlog series disappear from that scrape instead of
   showing a stale value, and the page is still served, so the publisher does not look down.
   Counting the backlog costs two small queries per scrape through the partial pending indexes.
-  Queue depths come from RabbitMQ's own Prometheus plugin, not from our code.
+  The publisher reports its own backlog, so a stopped publisher shows as `up == 0` rather than as
+  a growing age; the age catches a publisher that runs but cannot publish. Rates come from the
+  increase between scrapes, so a series that first appears at 20 loses those 20: the worker
+  starts its known series at 0, but the first request of a new route and status combination in
+  the API is missed. Queue depths come from RabbitMQ's own Prometheus plugin, not from our code.
+  Prometheus (scraping every 5 s) and Grafana run in Compose; the dashboard is provisioned from
+  `infra/grafana`, so edits in the UI are not saved: change the JSON instead.
