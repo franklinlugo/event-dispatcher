@@ -28,7 +28,8 @@ roadmap in `README.md`.
 - Docker Compose for local infrastructure
 - Kafka (KRaft, single node in dev) via `@confluentinc/kafka-javascript`
 - Dashboard: React, Vite, TanStack Query, Tailwind CSS (`apps/dashboard`, browser code)
-- Later phases: Prometheus/Grafana
+- Metrics: Prometheus text format via `prom-client`; each process serves `GET /metrics` on its own port (`@event-dispatcher/shared/metrics`)
+- Later phases: Prometheus and Grafana in Compose
 
 ## Folder layout
 
@@ -59,9 +60,9 @@ Run from the repo root.
 | DB shell | `docker compose exec postgres psql -U dispatcher -d event_dispatcher` | ready |
 | Typecheck | `npm run typecheck` | ready |
 | Test | `npm test` | ready (needs `npm run infra:up`; uses the `<db>_test` database, reset on every run; Vitest projects `backend` and `dashboard`, run one with `npx vitest run --project dashboard`) |
-| Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000) |
-| Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ, exiting if that connection drops; a second loop relays `result_outbox` to the Kafka topic `delivery.results`) |
-| Dev (worker) | `npm run dev:worker` | ready (consumes the 8 shard queues `deliveries.requested.0`-`.7`, POSTs each delivery, records the attempt, then acks; failures wait in `deliveries.wait.N` and return to their shard, up to 6 attempts over ~2.5 h, then go to `deliveries.dead`; after 5 failures in a row an endpoint's circuit opens and its attempts fail without HTTP for 1 min) |
+| Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000; metrics on `API_METRICS_PORT`, default 9101) |
+| Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ, exiting if that connection drops; a second loop relays `result_outbox` to the Kafka topic `delivery.results`; metrics on `PUBLISHER_METRICS_PORT`, default 9102) |
+| Dev (worker) | `npm run dev:worker` | ready (consumes the 8 shard queues `deliveries.requested.0`-`.7`, POSTs each delivery, records the attempt, then acks; failures wait in `deliveries.wait.N` and return to their shard, up to 6 attempts over ~2.5 h, then go to `deliveries.dead`; after 5 failures in a row an endpoint's circuit opens and its attempts fail without HTTP for 1 min; metrics on `WORKER_METRICS_PORT`, default 9103) |
 | Dev (dashboard) | `npm run dev:dashboard` | ready (Vite on :5173; `/api` is proxied to the API on `API_PORT`; paste a tenant API key to sign in) |
 | Dev (metrics) | `npm run dev:metrics` | ready (consumer group `metrics` on `delivery.results`; counts each result once into `endpoint_metrics_hourly`, then commits its offset) |
 | Create tenant | `npm run tenant:create -- "Name"` | ready (prints the API key once) |
@@ -81,6 +82,7 @@ Update this table when a command is added or changes.
 - **SQL**: parameterized queries only (`$1, $2`), never string interpolation. Migrations are numbered, forward-only `.sql` files in `packages/shared/migrations/` (`0002_short_name.sql`). Never edit an applied migration; add a new one.
 - **Typecheck scripts**: a workspace gets a `typecheck` script once it has `.ts` files (an empty `src` makes `tsc` fail).
 - **Error handling**: validate input at the edges (HTTP, queue messages). Throw typed errors; never swallow errors silently. Every failed delivery attempt is retryable: network errors, timeouts, and any non-2xx response, 4xx included (a receiver's 404 or 401 is often a deploy or config change in progress). Only our own invalid input is permanent: an invalid queue message goes straight to the DLQ. Workers ack only after the outcome is persisted.
+- **Metrics**: register metrics on the registry the entry file creates and passes in, never on prom-client's global one. Labels only take a few fixed values (`result`, `route` pattern, `table`); never ids such as `tenantId` or a raw path.
 - **Logging**: structured JSON to stdout, one object per line, with a `level`, `msg`, and context ids (`tenantId`, `eventId`, `deliveryId`). Never log secrets, signing keys, or full payloads.
 - **Config**: read environment variables only through the helpers in `@event-dispatcher/shared/config`; each app builds its config once at startup in its entry file. Fail fast on missing or malformed config.
 - Prefer simple, readable code over clever abstractions.

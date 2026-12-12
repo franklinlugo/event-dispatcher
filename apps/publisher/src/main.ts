@@ -1,10 +1,12 @@
 import amqp from "amqplib";
 import pg from "pg";
-import { logLevelEnv, requiredEnv } from "@event-dispatcher/shared/config";
+import { logLevelEnv, portEnv, requiredEnv } from "@event-dispatcher/shared/config";
 import { DELIVERY_RESULTS_PARTITIONS, ensureTopic, kafkaClient } from "@event-dispatcher/shared/kafka";
 import { createLogger } from "@event-dispatcher/shared/logger";
+import { createRegistry, startMetricsServer } from "@event-dispatcher/shared/metrics";
 import { DELIVERY_RESULTS_TOPIC } from "@event-dispatcher/shared/messages";
 import { assertTopology, DELIVERIES_TOPOLOGY } from "@event-dispatcher/shared/topology";
+import { outboxMetrics } from "./metrics.ts";
 import { publishBatch } from "./publish-batch.ts";
 import { relayResults, resultProducer } from "./relay-results.ts";
 import { runPollingLoop } from "./run-publisher.ts";
@@ -14,6 +16,7 @@ const config = {
   rabbitmqUrl: requiredEnv("RABBITMQ_URL"),
   kafkaBrokers: requiredEnv("KAFKA_BROKERS"),
   logLevel: logLevelEnv(),
+  metricsPort: portEnv("PUBLISHER_METRICS_PORT", 9102),
   batchSize: 100,
   pollIntervalMs: 1000,
   // How long Kafka may take to store a batch before it fails and its rows are retried.
@@ -24,6 +27,10 @@ const logger = createLogger(config.logLevel);
 const pool = new pg.Pool({ connectionString: config.databaseUrl });
 // An idle client can fail (e.g. Postgres restarts); without this listener the process crashes.
 pool.on("error", (error) => logger.error("idle database client error", { error: error.message }));
+
+const registry = createRegistry();
+outboxMetrics(registry, pool, logger);
+const metricsServer = await startMetricsServer(registry, config.metricsPort, logger);
 
 const connection = await amqp.connect(config.rabbitmqUrl);
 const channel = await connection.createConfirmChannel();
@@ -53,7 +60,8 @@ connection.on("close", exitUnlessShuttingDown("broker connection"));
 channel.on("error", (error: Error) => logger.error("broker channel error", { error: error.message }));
 channel.on("close", exitUnlessShuttingDown("broker channel"));
 
-// On SIGTERM finish the current batches, then close the broker connections and the pool.
+// On SIGTERM finish the current batches, then close the broker connections, the metrics server
+// and the pool.
 function shutdown(signal: string): void {
   logger.info("shutting down", { signal });
   controller.abort();
@@ -65,6 +73,7 @@ logger.info("publisher started", {
   exchange: DELIVERIES_TOPOLOGY.exchange,
   resultsTopic: DELIVERY_RESULTS_TOPIC,
   batchSize: config.batchSize,
+  metricsPort: config.metricsPort,
 });
 const loop = { logger, batchSize: config.batchSize, pollIntervalMs: config.pollIntervalMs, signal: controller.signal };
 await Promise.all([
@@ -81,5 +90,6 @@ await Promise.all([
 ]);
 await producer.disconnect();
 await connection.close();
+metricsServer.close();
 await pool.end();
 logger.info("publisher stopped");

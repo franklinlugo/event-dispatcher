@@ -70,8 +70,9 @@ flowchart LR
 | Stream | Kafka in KRaft mode (`@confluentinc/kafka-javascript`) |
 | Dashboard | React, Vite, TanStack Query, Tailwind CSS |
 | Tests | Vitest (Testing Library and jsdom for the dashboard) |
+| Metrics | Prometheus format (`prom-client`), one `/metrics` port per process |
 | Local infra | Docker Compose |
-| Later | Prometheus/Grafana |
+| Later | Prometheus and Grafana in Compose |
 
 ## Roadmap
 
@@ -141,6 +142,10 @@ npm run dev:worker     # delivers webhooks, retries failures, sends exhausted on
 npm run dev:metrics    # reads delivery results from Kafka into hourly metrics per endpoint
 npm run dev:dashboard  # delivery history and replay at http://localhost:5173
 ```
+
+The API, the publisher, and the worker also serve Prometheus metrics at `/metrics` on their own
+ports: 9101, 9102, and 9103 (`API_METRICS_PORT`, `PUBLISHER_METRICS_PORT`, `WORKER_METRICS_PORT`).
+A second worker on the same machine needs another port.
 
 ### 3. Send your first webhook
 
@@ -226,6 +231,13 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
   ```sh
   curl -sS -X POST localhost:3000/deliveries/<delivery id>/replay -H "authorization: Bearer $API_KEY"
   ```
+- **Metrics**: each process serves its numbers in the Prometheus text format:
+
+  ```sh
+  curl -sS localhost:9101/metrics | grep http_request_duration_seconds_count   # API requests
+  curl -sS localhost:9102/metrics | grep outbox_                               # outbox backlog
+  curl -sS localhost:9103/metrics | grep -E 'webhook_attempts|deliveries_dead' # deliveries
+  ```
 - **Circuit breaker**: after 5 failures in a row to the same endpoint, its attempts fail at once
   with the error `circuit open` (no HTTP request) for one minute, then one trial request decides
   whether it closes. See `consecutive_failures` and `circuit_open_until` in `endpoints`.
@@ -306,6 +318,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 19 | [Keyset pagination for the delivery history](#19-keyset-pagination-for-the-delivery-history) | Pages that repeat or skip events while new ones arrive |
 | 20 | [Replay as a new delivery from Postgres](#20-replay-as-a-new-delivery-from-postgres) | A replay that collides with the original's history, or is lost or duplicated |
 | 21 | [Dashboard signs in with the tenant's API key](#21-dashboard-signs-in-with-the-tenants-api-key) | A browser-to-API setup that needs CORS or leaks the key beyond its tab |
+| 22 | [Prometheus metrics on a private port, with few labels](#22-prometheus-metrics-on-a-private-port-with-few-labels) | Failures nobody notices until a tenant complains |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -624,3 +637,25 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   events, not only read them. A production dashboard would sign users in with an `HttpOnly`
   session cookie and keep API keys on the server. Memory only would be safer but asks for the key
   on every reload.
+
+### 22. Prometheus metrics on a private port, with few labels
+- **Context**: logs explain what happened to one event, but not whether deliveries are failing
+  more than usual or the outbox is falling behind. Without numbers over time, an outage shows up
+  as a tenant's complaint. `endpoint_metrics_hourly` is product data per tenant, hourly; this is
+  operational health per process, every few seconds.
+- **Options**: push metrics to a collector (StatsD); expose them for Prometheus to scrape (pull);
+  write the Prometheus text format by hand or use `prom-client`.
+- **Decision**: each process serves `GET /metrics` with `prom-client` on its own port, separate
+  from the API's public port, so tenants never see internals. The API records one histogram of
+  request durations by method, route pattern, and status code (its `_count` is the request
+  counter). The worker counts attempts by result (`succeeded`, `failed`, `circuit_open`),
+  request durations, and deliveries that went dead. The publisher reads the backlog of both
+  outboxes from Postgres on every scrape: pending rows and the age of the oldest one. Every
+  process adds the standard Node metrics (CPU, memory, event loop lag).
+- **Trade-offs**: labels stay low-cardinality; each label combination is its own time series, so
+  `tenantId` or a raw path with ids would create one series per tenant or per id. The route label
+  is the pattern (`/events/:id`), and unknown paths share `unmatched`. Per-tenant numbers stay in
+  Postgres. If Postgres cannot be read, the backlog series disappear from that scrape instead of
+  showing a stale value, and the page is still served, so the publisher does not look down.
+  Counting the backlog costs two small queries per scrape through the partial pending indexes.
+  Queue depths come from RabbitMQ's own Prometheus plugin, not from our code.

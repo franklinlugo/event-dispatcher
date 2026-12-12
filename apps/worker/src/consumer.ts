@@ -23,6 +23,7 @@ import { shardRoutingKey, type DeliveryRequestedMessage } from "@event-dispatche
 import { maxAttempts, type Topology } from "@event-dispatcher/shared/topology";
 import { retryDelayMs } from "./backoff.ts";
 import { deliver } from "./deliver.ts";
+import type { WorkerMetrics } from "./metrics.ts";
 
 export interface ConsumerOptions {
   pool: pg.Pool;
@@ -33,6 +34,7 @@ export interface ConsumerOptions {
   prefetch: number; // per shard
   random: () => number; // jitter source; Math.random in production
   onFatal: (error: unknown) => void;
+  metrics: WorkerMetrics;
 }
 
 export interface Consumer {
@@ -87,6 +89,7 @@ export async function startConsumer(options: ConsumerOptions): Promise<Consumer>
         timeoutMs: options.timeoutMs,
         maxAttempts: attemptsAllowed,
       });
+      options.metrics.record(outcome);
       if (outcome.kind === "skipped") {
         logger.info("delivery skipped", { deliveryId, shard, reason: outcome.reason });
         channel.ack(message);

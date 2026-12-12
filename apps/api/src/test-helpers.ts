@@ -3,6 +3,7 @@
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import pg from "pg";
+import { Registry } from "prom-client";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
 import type { LogContext, Logger, LogLevel } from "@event-dispatcher/shared/logger";
 import { generateApiKey, hashApiKey } from "./api-key.ts";
@@ -19,6 +20,8 @@ export interface TestApi {
   logs: LogEntry[];
   // The app's clock: real time while `now` is null; set it to freeze or move time in a test.
   clock: { now: Date | null };
+  // The app's metrics in the Prometheus text format, as GET /metrics would serve them.
+  metrics(): Promise<string>;
   request(
     path: string,
     init?: { apiKey?: string; method?: string; body?: unknown; headers?: Record<string, string> },
@@ -37,7 +40,8 @@ export async function startTestApi(): Promise<TestApi> {
   const logger: Logger = { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") };
 
   const clock: TestApi["clock"] = { now: null };
-  const server: Server = createApp({ pool, logger, now: () => clock.now ?? new Date() }).listen(0);
+  const registry = new Registry();
+  const server: Server = createApp({ pool, logger, registry, now: () => clock.now ?? new Date() }).listen(0);
   await new Promise<void>((resolve) => server.once("listening", () => resolve()));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
@@ -45,6 +49,7 @@ export async function startTestApi(): Promise<TestApi> {
     pool,
     logs,
     clock,
+    metrics: () => registry.metrics(),
     request(path, init = {}) {
       const headers: Record<string, string> = { "content-type": "application/json", ...init.headers };
       if (init.apiKey) headers["authorization"] = `Bearer ${init.apiKey}`;

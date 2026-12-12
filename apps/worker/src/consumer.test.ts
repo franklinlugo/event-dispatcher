@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import type http from "node:http";
 import amqp from "amqplib";
 import pg from "pg";
+import { Registry } from "prom-client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { requiredEnv } from "@event-dispatcher/shared/config";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
 import { shardRoutingKey } from "@event-dispatcher/shared/messages";
 import { assertTopology, deleteTopology, deliveriesTopology, type Topology } from "@event-dispatcher/shared/topology";
 import { startConsumer } from "./consumer.ts";
+import { workerMetrics } from "./metrics.ts";
 import { addDelivery, recordingLogger, resetDatabase, seedDelivery, startReceiver, type Receiver } from "./test-helpers.ts";
 
 // Each run uses its own exchange and queues, so tests never touch the development broker state.
@@ -53,6 +55,7 @@ function start(
   options: { onFatal?: (error: unknown) => void; topology?: Topology; random?: () => number; timeoutMs?: number } = {},
 ) {
   const { entries, logger } = recordingLogger();
+  const registry = new Registry();
   const consumer = startConsumer({
     pool,
     channel,
@@ -62,8 +65,15 @@ function start(
     prefetch: 10,
     random: options.random ?? Math.random,
     onFatal: options.onFatal ?? (() => {}),
+    metrics: workerMetrics(registry),
   });
-  return { entries, consumer };
+  return { entries, consumer, registry };
+}
+
+// The value of one series in the Prometheus text output, or undefined if it is absent.
+async function metricValue(registry: Registry, series: string): Promise<number | undefined> {
+  const line = (await registry.metrics()).split("\n").find((candidate) => candidate.startsWith(`${series} `));
+  return line === undefined ? undefined : Number(line.slice(series.length + 1));
 }
 
 async function useReceiver(respond: (req: http.IncomingMessage, res: http.ServerResponse) => void): Promise<void> {
@@ -278,5 +288,61 @@ describe("delivery consumer", () => {
     } finally {
       await slow.close();
     }
+  });
+
+  describe("metrics", () => {
+    it("counts a successful attempt and records how long its request took", async () => {
+      const seeded = await seedDelivery(pool, endpoint.url);
+      const { consumer, registry } = start();
+
+      send(JSON.stringify({ deliveryId: seeded.deliveryId }));
+
+      await vi.waitFor(async () => expect(await deliveryState(seeded.deliveryId)).toMatchObject({ status: "succeeded" }));
+      await (await consumer).stop();
+      expect(await metricValue(registry, 'webhook_attempts_total{result="succeeded"}')).toBe(1);
+      expect(await metricValue(registry, 'webhook_request_duration_seconds_count{result="succeeded"}')).toBe(1);
+      expect(await metricValue(registry, "deliveries_dead_total")).toBe(0);
+    });
+
+    it("counts every failed attempt and the delivery that goes dead", async () => {
+      await useReceiver((_req, res) => res.writeHead(500).end());
+      const seeded = await seedDelivery(pool, endpoint.url);
+      const { consumer, registry } = start();
+
+      send(JSON.stringify({ deliveryId: seeded.deliveryId }));
+
+      await vi.waitFor(async () => expect(await deliveryState(seeded.deliveryId)).toMatchObject({ status: "dead" }));
+      await (await consumer).stop();
+      expect(await metricValue(registry, 'webhook_attempts_total{result="failed"}')).toBe(3);
+      expect(await metricValue(registry, 'webhook_request_duration_seconds_count{result="failed"}')).toBe(3);
+      expect(await metricValue(registry, "deliveries_dead_total")).toBe(1);
+    });
+
+    it("counts attempts blocked by an open circuit apart, without a request duration", async () => {
+      const seeded = await seedDelivery(pool, endpoint.url);
+      await pool.query("UPDATE endpoints SET circuit_open_until = now() + interval '1 hour' WHERE id = $1", [seeded.endpointId]);
+      const { consumer, registry } = start();
+
+      send(JSON.stringify({ deliveryId: seeded.deliveryId }));
+
+      await vi.waitFor(async () => expect(await deliveryState(seeded.deliveryId)).toMatchObject({ status: "dead" }));
+      await (await consumer).stop();
+      expect(endpoint.requests).toHaveLength(0);
+      expect(await metricValue(registry, 'webhook_attempts_total{result="circuit_open"}')).toBe(3);
+      expect(await metricValue(registry, 'webhook_request_duration_seconds_count{result="circuit_open"}')).toBeUndefined();
+      expect(await metricValue(registry, "deliveries_dead_total")).toBe(1);
+    });
+
+    it("counts nothing for a delivery it skips", async () => {
+      const seeded = await seedDelivery(pool, endpoint.url);
+      await pool.query("UPDATE deliveries SET status = 'succeeded' WHERE id = $1", [seeded.deliveryId]);
+      const { entries, consumer, registry } = start();
+
+      send(JSON.stringify({ deliveryId: seeded.deliveryId }));
+
+      await vi.waitFor(() => expect(entries.some((entry) => entry.msg === "delivery skipped")).toBe(true));
+      await (await consumer).stop();
+      expect(await registry.metrics()).not.toContain("webhook_attempts_total{");
+    });
   });
 });
