@@ -72,6 +72,7 @@ flowchart LR
 | Stream | Kafka in KRaft mode (`@confluentinc/kafka-javascript`) |
 | Dashboard | React, Vite, TanStack Query, Tailwind CSS |
 | Tests | Vitest (Testing Library and jsdom for the dashboard) |
+| Rate limit store | PostgreSQL by default, or Redis (`redis`), chosen with `RATE_LIMITER` |
 | Metrics | Prometheus (`prom-client` in each process) and Grafana |
 | Local infra | Docker Compose |
 
@@ -90,7 +91,7 @@ flowchart LR
 - [x] HMAC signatures (Standard Webhooks headers, `webhook-id` for receiver-side deduplication)
 - [x] Per-tenant rate limiting on publish (token bucket in Postgres)
 - [x] Per-tenant isolation in delivery (tenants sharded over 8 queues)
-- [ ] Redis rate limiter, to compare with the Postgres one
+- [x] Redis rate limiter, to compare with the Postgres one
 - [x] Circuit breaker for failing endpoints
 
 ### Phase 3: Streaming
@@ -115,7 +116,7 @@ Requires Node.js 22.18 or later and Docker.
 npm install
 cp .env.example .env
 npm run infra:up      # PostgreSQL :5432, RabbitMQ :5672 (UI :15672), Kafka :9092,
-                      # Prometheus :9090, Grafana :3001
+                      # Redis :6379, Prometheus :9090, Grafana :3001
 npm run migrate       # create the tables
 ```
 
@@ -147,6 +148,9 @@ npm run dev:dashboard  # delivery history and replay at http://localhost:5173
 The API, the publisher, and the worker also serve Prometheus metrics at `/metrics` on their own
 ports: 9101, 9102, and 9103 (`API_METRICS_PORT`, `PUBLISHER_METRICS_PORT`, `WORKER_METRICS_PORT`).
 A second worker on the same machine needs another port.
+
+Rate limit buckets live in Postgres. To keep them in Redis instead, start the API with
+`RATE_LIMITER=redis` (it reads `REDIS_URL`). The tests run both, so `npm test` needs `REDIS_URL`.
 
 ### 3. Send your first webhook
 
@@ -325,6 +329,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 20 | [Replay as a new delivery from Postgres](#20-replay-as-a-new-delivery-from-postgres) | A replay that collides with the original's history, or is lost or duplicated |
 | 21 | [Dashboard signs in with the tenant's API key](#21-dashboard-signs-in-with-the-tenants-api-key) | A browser-to-API setup that needs CORS or leaks the key beyond its tab |
 | 22 | [Prometheus metrics on a private port, with few labels](#22-prometheus-metrics-on-a-private-port-with-few-labels) | Failures nobody notices until a tenant complains |
+| 23 | [Rate limit in Redis as an option, failing open](#23-rate-limit-in-redis-as-an-option-failing-open) | Every publish adding a write to Postgres; a limiter outage stopping all publishing |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -499,7 +504,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 - **Trade-offs**: a fixed window allows twice the limit around the window edge; a token bucket
   allows controlled bursts and caps the average. In-memory state is free but multiplies the limit
   by the number of API instances and resets on restart. Redis is the usual choice (fast, built
-  for counters) but is a new dependency; it is on the roadmap to compare. In Postgres, each
+  for counters) but is a new dependency; decision 23 adds it as an option to compare. In Postgres, each
   request locks its tenant's row for a moment, so one tenant's requests queue behind each other
   without affecting other tenants, and every publish leaves a dead row version for autovacuum to
   clean up. The clock is each API instance's own; a clock behind the last
@@ -671,3 +676,26 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   the API is missed. Queue depths come from RabbitMQ's own Prometheus plugin, not from our code.
   Prometheus (scraping every 5 s) and Grafana run in Compose; the dashboard is provisioned from
   `infra/grafana`, so edits in the UI are not saved: change the JSON instead.
+
+### 23. Rate limit in Redis as an option, failing open
+- **Context**: the Postgres bucket (decision 14) adds an `UPDATE` to every publish, and one
+  tenant's requests wait for each other on its row lock. Redis is the usual store for rate limit
+  counters; the roadmap asked to compare both.
+- **Options**: replace the Postgres bucket; keep both behind one interface. In Redis: a few
+  commands in a `MULTI` transaction; a Lua script. When Redis is unreachable: fail closed (`500`,
+  nobody publishes) or fail open (no limit while it is down).
+- **Decision**: both stores implement the same token bucket, and `RATE_LIMITER=postgres|redis`
+  picks one (Postgres by default). In Redis a Lua script reads, refills, spends, and writes the
+  bucket, and sets a 60 s expiry so idle tenants' buckets disappear. The same test suite runs
+  against both. The API fails open: when Redis cannot be reached, the request goes through and
+  a warning is logged. The client does not queue commands while disconnected and reconnects in
+  the background, so the API also starts without Redis.
+- **Trade-offs**: Redis runs one script at a time, so the script cannot be interleaved, the same
+  guarantee as the row lock, with no write to Postgres. It is one more service to run, and its
+  buckets are not durable, which is harmless: a lost bucket counts as a full one, at worst a
+  burst of 100 extra requests. Failing open protects publishing from a limiter outage but leaves
+  tenants unlimited while Redis is down; the crash-only processes (decision 9) die instead,
+  because they lose no work by dying, while failing closed here would stop every tenant. A Redis
+  that accepts connections but never answers would still hold requests: there is no command
+  timeout yet. `MULTI` was not enough because the refill needs to read the bucket before
+  deciding, and a read inside `MULTI` only returns when the transaction runs.

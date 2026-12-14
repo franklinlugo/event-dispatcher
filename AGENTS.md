@@ -27,6 +27,7 @@ roadmap in `README.md`.
 - Vitest
 - Docker Compose for local infrastructure
 - Kafka (KRaft, single node in dev) via `@confluentinc/kafka-javascript`
+- Redis via `redis`, only for rate limit buckets when the API runs with `RATE_LIMITER=redis` (Postgres is the default)
 - Dashboard: React, Vite, TanStack Query, Tailwind CSS (`apps/dashboard`, browser code)
 - Metrics: Prometheus text format via `prom-client`; each process serves `GET /metrics` on its own port (`@event-dispatcher/shared/metrics`)
 - Monitoring: Prometheus and Grafana in Compose, configured in `infra/` (dashboard JSON provisioned from `infra/grafana/dashboards`)
@@ -42,7 +43,7 @@ apps/dashboard/   Web dashboard (React): delivery history per event and replay o
 packages/shared/  Shared types, config loading, logging, DB/broker helpers
 docs/             Architecture notes and design decisions
 infra/            Infra config files (e.g. Prometheus, Grafana) as they are added
-compose.yaml      Local infrastructure (Postgres, RabbitMQ, Kafka, Prometheus, Grafana); `docker compose` finds it from the root
+compose.yaml      Local infrastructure (Postgres, RabbitMQ, Kafka, Redis, Prometheus, Grafana); `docker compose` finds it from the root
 ```
 
 Each app is a separate process that scales independently (few publishers, many workers).
@@ -59,8 +60,8 @@ Run from the repo root.
 | Stop infra | `npm run infra:down` | ready |
 | DB shell | `docker compose exec postgres psql -U dispatcher -d event_dispatcher` | ready |
 | Typecheck | `npm run typecheck` | ready |
-| Test | `npm test` | ready (needs `npm run infra:up`; uses the `<db>_test` database, reset on every run; Vitest projects `backend` and `dashboard`, run one with `npx vitest run --project dashboard`) |
-| Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000; metrics on `API_METRICS_PORT`, default 9101) |
+| Test | `npm test` | ready (needs `npm run infra:up` and `REDIS_URL`, since the rate limit tests run against Postgres and Redis; uses the `<db>_test` database, reset on every run; Vitest projects `backend` and `dashboard`, run one with `npx vitest run --project dashboard`) |
+| Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000; rate limit buckets in Postgres, or Redis with `RATE_LIMITER=redis`; metrics on `API_METRICS_PORT`, default 9101) |
 | Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ, exiting if that connection drops; a second loop relays `result_outbox` to the Kafka topic `delivery.results`; metrics on `PUBLISHER_METRICS_PORT`, default 9102) |
 | Dev (worker) | `npm run dev:worker` | ready (consumes the 8 shard queues `deliveries.requested.0`-`.7`, POSTs each delivery, records the attempt, then acks; failures wait in `deliveries.wait.N` and return to their shard, up to 6 attempts over ~2.5 h, then go to `deliveries.dead`; after 5 failures in a row an endpoint's circuit opens and its attempts fail without HTTP for 1 min; metrics on `WORKER_METRICS_PORT`, default 9103) |
 | Dev (dashboard) | `npm run dev:dashboard` | ready (Vite on :5173; `/api` is proxied to the API on `API_PORT`; paste a tenant API key to sign in) |

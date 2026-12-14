@@ -66,6 +66,18 @@ services:
       retries: 10
       start_period: 20s
 
+  # Rate limit buckets when the API runs with RATE_LIMITER=redis. They are short-lived counters
+  # (a lost bucket is a full one), so there is no volume.
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   # Scrapes /metrics from the apps on the host and from RabbitMQ. UI: http://localhost:9090
   prometheus:
     image: prom/prometheus:v3.17.0

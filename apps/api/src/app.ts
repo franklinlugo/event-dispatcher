@@ -8,21 +8,24 @@ import { endpointsRouter } from "./endpoints/routes.ts";
 import { errorHandler } from "./errors.ts";
 import { eventsRouter } from "./events/routes.ts";
 import { httpMetrics } from "./metrics.ts";
-import { rateLimit } from "./rate-limit.ts";
+import { postgresTokenBucket, rateLimit, type TokenBucket } from "./rate-limit.ts";
 
 // Builds the Express app without listening, so tests can start it on a random port.
-// `now` is the clock for rate limiting; tests inject one to control time. Request metrics go to
-// `registry`, which the process serves on its separate metrics port.
+// `now` is the clock for rate limiting; tests inject one to control time. `tokenBucket` is where
+// rate limit buckets live (Postgres unless given). Request metrics go to `registry`, which the
+// process serves on its separate metrics port.
 export function createApp({
   pool,
   logger,
   registry,
   now = () => new Date(),
+  tokenBucket = postgresTokenBucket(pool),
 }: {
   pool: pg.Pool;
   logger: Logger;
   registry: Registry;
   now?: () => Date;
+  tokenBucket?: TokenBucket;
 }): Express {
   const app = express();
   app.disable("x-powered-by");
@@ -32,7 +35,7 @@ export function createApp({
   app.use("/endpoints", authenticate(pool), endpointsRouter(pool));
   app.use("/deliveries", authenticate(pool), deliveriesRouter(pool, logger));
   // Only publishing is rate limited; reading history and managing endpoints are low-volume traffic.
-  app.use("/events", authenticate(pool), eventsRouter(pool, logger, rateLimit(pool, logger, now)));
+  app.use("/events", authenticate(pool), eventsRouter(pool, logger, rateLimit(tokenBucket, logger, now)));
 
   app.use((_req, res) => {
     res.status(404).json({ error: "not_found" });

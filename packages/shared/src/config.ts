@@ -20,6 +20,17 @@ export function portEnv(name: string, fallback: number): number {
   return port;
 }
 
+// One of a fixed set of values, such as which implementation to use. Unset or empty means the fallback.
+export function choiceEnv<const T extends string>(name: string, choices: readonly T[], fallback: T): T {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const choice = choices.find((candidate) => candidate === raw);
+  if (!choice) {
+    throw new Error(`${name} must be one of ${choices.join(", ")}, got "${raw}"`);
+  }
+  return choice;
+}
+
 export function logLevelEnv(name = "LOG_LEVEL"): LogLevel {
   const raw = process.env[name] || "info";
   const level = LOG_LEVELS.find((candidate) => candidate === raw);

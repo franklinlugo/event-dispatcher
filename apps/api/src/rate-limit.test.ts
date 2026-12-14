@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { RATE_LIMIT_BURST, RATE_LIMIT_PER_SECOND } from "./rate-limit.ts";
-import { countRows, createTenant, resetDatabase, startTestApi, type TestApi } from "./test-helpers.ts";
+import { countRows, createTenant, resetDatabase, startTestApi, type RateLimiter, type TestApi } from "./test-helpers.ts";
 
 let api: TestApi;
 const start = new Date("2026-12-08T12:00:00Z");
@@ -21,21 +21,23 @@ async function spendBurst(apiKey: string): Promise<void> {
   }
 }
 
-beforeAll(async () => {
-  api = await startTestApi();
-});
+// Both limiters must behave the same: the suite runs once with the bucket in Postgres and once
+// with it in Redis.
+describe.each<RateLimiter>(["postgres", "redis"])("rate limiting on POST /events (%s)", (rateLimiter) => {
+  beforeAll(async () => {
+    api = await startTestApi({ rateLimiter });
+  });
 
-afterAll(async () => {
-  await api.close();
-});
+  afterAll(async () => {
+    await api.close();
+  });
 
-beforeEach(async () => {
-  await resetDatabase(api.pool);
-  api.logs.length = 0;
-  api.clock.now = start;
-});
+  beforeEach(async () => {
+    await resetDatabase(api.pool);
+    api.logs.length = 0;
+    api.clock.now = start;
+  });
 
-describe("rate limiting on POST /events", () => {
   it("allows a burst and then answers 429 with Retry-After", async () => {
     const tenant = await createTenant(api.pool, "shop");
     await spendBurst(tenant.apiKey);
@@ -67,6 +69,20 @@ describe("rate limiting on POST /events", () => {
 
     api.clock.now = at(60_000); // a minute idle: back to a full bucket, not 3000 tokens
     await spendBurst(tenant.apiKey);
+    expect((await post(tenant.apiKey)).status).toBe(429);
+  });
+
+  it("does not take tokens away when a request comes with a clock behind", async () => {
+    // Another API instance whose clock is a second behind must not count negative refill time.
+    const tenant = await createTenant(api.pool, "shop");
+    api.clock.now = at(1_000);
+    expect((await post(tenant.apiKey)).status).toBe(400);
+
+    api.clock.now = at(0);
+    expect((await post(tenant.apiKey)).status).toBe(400);
+
+    api.clock.now = at(1_000);
+    for (let i = 0; i < RATE_LIMIT_BURST - 2; i++) expect((await post(tenant.apiKey)).status).toBe(400);
     expect((await post(tenant.apiKey)).status).toBe(429);
   });
 
@@ -123,5 +139,49 @@ describe("rate limiting on POST /events", () => {
     });
 
     expect(response.status).toBe(201);
+  });
+});
+
+describe("rate limiting with Redis", () => {
+  beforeAll(async () => {
+    api = await startTestApi({ rateLimiter: "redis" });
+  });
+
+  afterAll(async () => {
+    await api.close();
+  });
+
+  beforeEach(async () => {
+    await resetDatabase(api.pool);
+    api.logs.length = 0;
+    api.clock.now = start;
+  });
+
+  it("expires the bucket of an idle tenant", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+    expect((await post(tenant.apiKey)).status).toBe(400);
+
+    const ttl = await api.redis?.pTTL(`rate_limit:${tenant.id}`);
+
+    expect(ttl).toBeGreaterThan(0);
+    expect(ttl).toBeLessThanOrEqual(60_000);
+  });
+
+  it("lets requests through and logs a warning when Redis is unavailable", async () => {
+    const tenant = await createTenant(api.pool, "shop");
+    const broken = await startTestApi({ rateLimiter: "redis" });
+    broken.clock.now = start;
+    broken.redis?.destroy();
+
+    try {
+      const response = await broken.request("/events", { method: "POST", body: validBody, apiKey: tenant.apiKey });
+
+      expect(response.status).toBe(202);
+      expect(broken.logs).toContainEqual(
+        expect.objectContaining({ level: "warn", msg: "rate limiter unavailable, allowing request", context: expect.objectContaining({ tenantId: tenant.id }) }),
+      );
+    } finally {
+      await broken.close();
+    }
   });
 });
