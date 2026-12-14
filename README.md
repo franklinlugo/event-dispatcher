@@ -104,7 +104,6 @@ flowchart LR
 ### Phase 5: Operations
 - [x] Prometheus/Grafana observability
 - [ ] Chaos tests (kill workers/broker, prove no event is lost)
-- [ ] Deploy on a VPS with Docker
 
 ## Running locally
 
