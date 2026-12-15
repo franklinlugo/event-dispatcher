@@ -14,10 +14,6 @@ RabbitMQ → delivery worker → HTTP POST → retry (TTL queues + DLX) → DLQ 
 Each attempt also writes a `result_outbox` row; the publisher relays it to Kafka (`delivery.results`),
 and the metrics consumer aggregates it into hourly metrics.
 
-The project has two equal goals: **learning** (queues, reliability, distributed systems) and
-**portfolio** (README, diagrams, tests, live demo). Work in the current phase only; see the
-roadmap in `README.md`.
-
 ## Stack
 
 - Node.js >= 22.18 (runs `.ts` files natively via type stripping; no build step in dev), TypeScript (strict, ESM), npm workspaces
@@ -100,13 +96,11 @@ Update this table when a command is added or changes.
 - Tests are deterministic: inject clocks and random sources (jitter) instead of relying on real time.
 - Write the failing test first when the expected behavior is clear.
 
-## Teaching mode (how to work with the owner)
-
-The owner is a senior engineer new to message queues and event-driven systems.
+## Working with the owner
 
 - Before implementing a non-trivial piece, explain the concept and the trade-off in a few sentences, then implement it.
 - Name the failure scenario each pattern protects against (e.g., "crash between DB commit and publish loses the event").
-- Work in small steps. Stop and wait for confirmation before moving to the next step. Never build several phases at once.
+- Work in small steps. Stop and wait for confirmation before moving to the next step.
 - If you see a better approach than the one requested, say so before implementing either.
 - Chat with the owner in Spanish. Write all code, docs, and commit messages in English.
 
@@ -117,4 +111,3 @@ The owner is a senior engineer new to message queues and event-driven systems.
 - Do not add abstractions or layers that were not requested.
 - Do not commit secrets or `.env` files. Only `.env.example` is tracked.
 - Do not skip, delete, or weaken tests to make them pass.
-- Do not work ahead of the current phase.

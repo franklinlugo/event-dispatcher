@@ -76,36 +76,6 @@ flowchart LR
 | Metrics | Prometheus (`prom-client` in each process) and Grafana |
 | Local infra | Docker Compose |
 
-## Roadmap
-
-### Phase 1: MVP
-- [x] Register endpoints
-- [x] Publish events (event, deliveries and outbox in one transaction)
-- [x] Outbox publisher with publisher confirms
-- [x] Worker delivers over HTTP (manual ack after the attempt is stored)
-- [x] Retries with exponential backoff + jitter (one TTL queue per tier, per-message jittered expiration)
-- [x] Dead letter queue (exhausted deliveries and invalid messages)
-
-### Phase 2: Robustness
-- [x] Idempotency keys
-- [x] HMAC signatures (Standard Webhooks headers, `webhook-id` for receiver-side deduplication)
-- [x] Per-tenant rate limiting on publish (token bucket in Postgres)
-- [x] Per-tenant isolation in delivery (tenants sharded over 8 queues)
-- [x] Redis rate limiter, to compare with the Postgres one
-- [x] Circuit breaker for failing endpoints
-
-### Phase 3: Streaming
-- [x] Delivery results stream on Kafka (result outbox in the attempt's transaction, relayed by the publisher)
-- [x] Metrics consumer (consumer group, manual offset commits, deduplicated by `resultId`)
-
-### Phase 4: Dashboard
-- [x] Delivery history per event (`GET /events`, `GET /events/:id`, and the dashboard)
-- [x] Manual replay (`POST /deliveries/:id/replay`, and a button on dead deliveries)
-
-### Phase 5: Operations
-- [x] Prometheus/Grafana observability
-- [x] Chaos tests (kill workers/broker, prove no event is lost): `npm run chaos`, and a stale delivery sweep for messages the broker loses
-
 ## Running locally
 
 Requires Node.js 22.18 or later and Docker.
@@ -432,7 +402,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   A receiver's 404 or 401 is often a deploy or a configuration change in progress. Only our own
   invalid input (a malformed queue message) is permanent.
 - **Trade-offs**: an endpoint that is truly gone receives all 6 attempts before the delivery is
-  marked dead. The circuit breaker planned for phase 2 addresses that.
+  marked dead. The circuit breaker (decision 13) stops it from using up worker capacity meanwhile.
 
 ### 8. Dead letter queue through the main queue's DLX
 - **Context**: retries must end, and what they leave behind must stay inspectable and replayable.
@@ -559,7 +529,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   the new worker or publisher (which declare the topology) before the new API.
 
 ### 16. Kafka client: the official Confluent library
-- **Context**: Phase 3 publishes delivery results to Kafka. The Node client has to be maintained
+- **Context**: delivery results are published to Kafka. The Node client has to be maintained
   and proven in production, because the guarantees (acks, ordering per partition, offsets) live
   inside it.
 - **Options**: `kafkajs` (pure JS, the long-time favorite, no release since February 2023);
@@ -705,7 +675,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 ### 23. Rate limit in Redis as an option, failing open
 - **Context**: the Postgres bucket (decision 14) adds an `UPDATE` to every publish, and one
   tenant's requests wait for each other on its row lock. Redis is the usual store for rate limit
-  counters; the roadmap asked to compare both.
+  counters.
 - **Options**: replace the Postgres bucket; keep both behind one interface. In Redis: a few
   commands in a `MULTI` transaction; a Lua script. When Redis is unreachable: fail closed (`500`,
   nobody publishes) or fail open (no limit while it is down).
@@ -726,8 +696,8 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   deciding, and a read inside `MULTI` only returns when the transaction runs.
 
 ### 24. Chaos tests and a stale delivery sweep
-- **Context**: every guarantee so far had its own test, but none checked the whole system while
-  its processes die. A manual experiment had already left one delivery `pending` forever: the
+- **Context**: every guarantee has its own test, but none checked the whole system while its
+  processes die. A broker failure in development had left one delivery `pending` forever: the
   broker lost its message after the publisher had marked the outbox row as published, and nothing
   ever looked at that delivery again.
 - **Options**: for the tests, a Vitest suite or a separate runner. For the gap, quorum queues
