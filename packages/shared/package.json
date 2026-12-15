@@ -9,6 +9,7 @@
     "./kafka": "./src/kafka.ts",
     "./messages": "./src/messages.ts",
     "./topology": "./src/topology.ts",
+    "./db/migrate": "./src/db/migrate.ts",
     "./db/test-database": "./src/db/test-database.ts",
     "./db/transaction": "./src/db/transaction.ts",
     "./metrics": "./src/metrics.ts"

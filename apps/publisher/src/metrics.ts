@@ -2,6 +2,7 @@
 //
 // - outbox_pending_rows{table}: rows written but not yet published.
 // - outbox_oldest_pending_age_seconds{table}: how long the oldest of them has waited.
+// - stale_deliveries_requeued_total: deliveries the stale delivery sweep republished.
 //
 // A growing age is the alarm for a publisher that runs but cannot publish: its loop is stuck or
 // its broker is down (Kafka for result_outbox; a lost RabbitMQ connection makes the publisher
@@ -12,7 +13,7 @@
 // logged; the rest of the page is still served. A guessed value would hide the outage, and
 // failing the whole page would make the publisher look down.
 import type pg from "pg";
-import { Gauge, type Registry } from "prom-client";
+import { Counter, Gauge, type Registry } from "prom-client";
 import type { Logger } from "@event-dispatcher/shared/logger";
 
 interface BacklogRow {
@@ -59,4 +60,14 @@ export function outboxMetrics(registry: Registry, pool: pg.Pool, logger: Logger)
     "Age of the oldest unpublished outbox row, by table; 0 when none is pending.",
     (row) => row.oldest_age_seconds,
   );
+}
+
+// Any increase means a delivery message was lost, or waited far longer than its retry schedule
+// allows: worth an alert even though the sweep already repaired it. No labels, so it starts at 0.
+export function staleDeliveryCounter(registry: Registry): Counter {
+  return new Counter({
+    name: "stale_deliveries_requeued_total",
+    help: "Deliveries the stale delivery sweep republished because their message never came back.",
+    registers: [registry],
+  });
 }

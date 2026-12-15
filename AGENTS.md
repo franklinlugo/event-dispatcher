@@ -41,6 +41,7 @@ apps/worker/      Delivery worker: consumes RabbitMQ, sends HTTP POST, records a
 apps/metrics/     Metrics consumer: reads delivery results from Kafka into hourly metrics
 apps/dashboard/   Web dashboard (React): delivery history per event and replay of dead deliveries
 packages/shared/  Shared types, config loading, logging, DB/broker helpers
+tools/chaos/      Chaos runner: kills processes and the broker under load, checks no event is lost
 docs/             Architecture notes and design decisions
 infra/            Infra config files (e.g. Prometheus, Grafana) as they are added
 compose.yaml      Local infrastructure (Postgres, RabbitMQ, Kafka, Redis, Prometheus, Grafana); `docker compose` finds it from the root
@@ -62,10 +63,11 @@ Run from the repo root.
 | Typecheck | `npm run typecheck` | ready |
 | Test | `npm test` | ready (needs `npm run infra:up` and `REDIS_URL`, since the rate limit tests run against Postgres and Redis; uses the `<db>_test` database, reset on every run; Vitest projects `backend` and `dashboard`, run one with `npx vitest run --project dashboard`) |
 | Dev (API) | `npm run dev:api` | ready (restarts on file changes; port `API_PORT`, default 3000; rate limit buckets in Postgres, or Redis with `RATE_LIMITER=redis`; metrics on `API_METRICS_PORT`, default 9101) |
-| Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ, exiting if that connection drops; a second loop relays `result_outbox` to the Kafka topic `delivery.results`; metrics on `PUBLISHER_METRICS_PORT`, default 9102) |
+| Dev (publisher) | `npm run dev:publisher` | ready (polls the outbox every second and publishes to RabbitMQ, exiting if that connection drops; a second loop relays `result_outbox` to the Kafka topic `delivery.results`; a third republishes stale deliveries (no progress past their longest wait plus `STALE_DELIVERY_GRACE_MS`, default 10 min); metrics on `PUBLISHER_METRICS_PORT`, default 9102) |
 | Dev (worker) | `npm run dev:worker` | ready (consumes the 8 shard queues `deliveries.requested.0`-`.7`, POSTs each delivery, records the attempt, then acks; failures wait in `deliveries.wait.N` and return to their shard, up to 6 attempts over ~2.5 h, then go to `deliveries.dead`; after 5 failures in a row an endpoint's circuit opens and its attempts fail without HTTP for 1 min; metrics on `WORKER_METRICS_PORT`, default 9103) |
 | Dev (dashboard) | `npm run dev:dashboard` | ready (Vite on :5173; `/api` is proxied to the API on `API_PORT`; paste a tenant API key to sign in) |
 | Dev (metrics) | `npm run dev:metrics` | ready (consumer group `metrics` on `delivery.results`; counts each result once into `endpoint_metrics_hourly`, then commits its offset) |
+| Chaos tests | `npm run chaos [-- <scenario>...]` | ready (needs `npm run infra:up`; own `<db>_chaos` database and `chaos` vhost; scenarios `workers`, `publisher`, `broker`, `message-loss`; kills the RabbitMQ container; not part of `npm test`) |
 | Create tenant | `npm run tenant:create -- "Name"` | ready (prints the API key once) |
 | Migrate | `npm run migrate` | ready (needs Postgres up; applies `packages/shared/migrations/*.sql`) |
 | Lint | `npm run lint` | not yet defined (tool pending decision) |

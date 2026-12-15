@@ -104,7 +104,7 @@ flowchart LR
 
 ### Phase 5: Operations
 - [x] Prometheus/Grafana observability
-- [ ] Chaos tests (kill workers/broker, prove no event is lost)
+- [x] Chaos tests (kill workers/broker, prove no event is lost): `npm run chaos`, and a stale delivery sweep for messages the broker loses
 
 ## Running locally
 
@@ -259,6 +259,30 @@ npm test              # needs the infrastructure up; uses a separate <db>_test d
 npm run typecheck
 ```
 
+### 6. Run the chaos tests
+
+```bash
+npm run chaos                       # every scenario, about 3 minutes
+npm run chaos -- workers broker     # only some of them
+```
+
+The chaos runner starts the API, a publisher and three workers against their own database
+(`<db>_chaos`) and RabbitMQ vhost (`chaos`), so development data is never touched. It acts as their
+process supervisor, sends 200 events per scenario while it breaks something, and then checks that
+every accepted event reached the receiver (a local server that fails the first request of about
+one event in five, so retries happen too). Duplicates are counted, not failed.
+
+| Scenario | What breaks |
+|----------|-------------|
+| `workers` | A random worker gets `SIGKILL` every 1.5 s |
+| `publisher` | The publisher gets `SIGKILL` twice and stays down 3 s each time |
+| `broker` | The RabbitMQ container is killed mid-run and started again |
+| `message-loss` | The broker loses every queued message, twice (the queues are purged) |
+
+It exits with 1 if any scenario fails. Killing the broker stops RabbitMQ for every vhost for a few
+seconds, so stop your dev workers first if you mind their reconnect errors. Process logs go to a
+temporary directory printed at the start.
+
 ## Verifying webhooks
 
 Webhooks follow [Standard Webhooks](https://www.standardwebhooks.com), so receivers can verify
@@ -330,6 +354,7 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
 | 21 | [Dashboard signs in with the tenant's API key](#21-dashboard-signs-in-with-the-tenants-api-key) | A browser-to-API setup that needs CORS or leaks the key beyond its tab |
 | 22 | [Prometheus metrics on a private port, with few labels](#22-prometheus-metrics-on-a-private-port-with-few-labels) | Failures nobody notices until a tenant complains |
 | 23 | [Rate limit in Redis as an option, failing open](#23-rate-limit-in-redis-as-an-option-failing-open) | Every publish adding a write to Postgres; a limiter outage stopping all publishing |
+| 24 | [Chaos tests and a stale delivery sweep](#24-chaos-tests-and-a-stale-delivery-sweep) | A delivery stuck forever because the broker lost its message |
 
 ### 1. Transactional outbox
 - **Context**: `POST /events` must store the event and tell RabbitMQ about it. No transaction
@@ -699,3 +724,29 @@ rule across all of them: **a duplicate is acceptable, a silent loss is not.**
   that accepts connections but never answers would still hold requests: there is no command
   timeout yet. `MULTI` was not enough because the refill needs to read the bucket before
   deciding, and a read inside `MULTI` only returns when the transaction runs.
+
+### 24. Chaos tests and a stale delivery sweep
+- **Context**: every guarantee so far had its own test, but none checked the whole system while
+  its processes die. A manual experiment had already left one delivery `pending` forever: the
+  broker lost its message after the publisher had marked the outbox row as published, and nothing
+  ever looked at that delivery again.
+- **Options**: for the tests, a Vitest suite or a separate runner. For the gap, quorum queues
+  (RabbitMQ replicates each message to several nodes) or a sweep in Postgres that republishes
+  deliveries with no progress for too long.
+- **Decision**: a separate runner, `npm run chaos`, outside `npm test` because it takes minutes
+  and kills the shared broker. It checks one invariant: every accepted event ends delivered (or
+  dead), duplicates allowed. Before the fix, `message-loss` failed with every lost message left as
+  a stuck delivery; `workers`, `publisher` and `broker` passed. The fix is a third loop in the
+  publisher: a delivery that is `pending` (with no unpublished outbox row), or `retrying` for
+  longer than its retry tier's delay plus jitter, plus a grace period (`STALE_DELIVERY_GRACE_MS`,
+  10 minutes by default), gets a new outbox row and its `updated_at` touched. Each one is logged
+  as a warning and counted in `stale_deliveries_requeued_total`. With it, all four scenarios pass.
+- **Trade-offs**: the sweep repairs a loss from any cause (broker, a bug, an operator purging a
+  queue), which quorum queues would not, and it adds no infrastructure; it needs a few-node
+  cluster to protect anything anyway. It relies on idempotent workers: when a message was only
+  slow, not lost, the second copy finds the delivery finished and is skipped; if both copies of a
+  retrying delivery arrive while it is still failing, each counts as an attempt. A queue backlog
+  longer than the grace period therefore gets one extra message per waiting delivery per grace
+  period, so the grace must stay above normal backlogs. A lost message is found only after its
+  longest legitimate wait, up to 2.4 hours for the last retry tier. A partial index on unfinished
+  deliveries keeps the sweep cheap as the table grows.

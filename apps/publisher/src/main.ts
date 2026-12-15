@@ -1,15 +1,16 @@
 import amqp from "amqplib";
 import pg from "pg";
-import { logLevelEnv, portEnv, requiredEnv } from "@event-dispatcher/shared/config";
+import { durationMsEnv, logLevelEnv, portEnv, requiredEnv } from "@event-dispatcher/shared/config";
 import { DELIVERY_RESULTS_PARTITIONS, ensureTopic, kafkaClient } from "@event-dispatcher/shared/kafka";
 import { createLogger } from "@event-dispatcher/shared/logger";
 import { createRegistry, startMetricsServer } from "@event-dispatcher/shared/metrics";
 import { DELIVERY_RESULTS_TOPIC } from "@event-dispatcher/shared/messages";
 import { assertTopology, DELIVERIES_TOPOLOGY } from "@event-dispatcher/shared/topology";
-import { outboxMetrics } from "./metrics.ts";
+import { outboxMetrics, staleDeliveryCounter } from "./metrics.ts";
 import { publishBatch } from "./publish-batch.ts";
 import { relayResults, resultProducer } from "./relay-results.ts";
 import { runPollingLoop } from "./run-publisher.ts";
+import { sweepStaleDeliveries } from "./sweep-stale-deliveries.ts";
 
 const config = {
   databaseUrl: requiredEnv("DATABASE_URL"),
@@ -21,6 +22,11 @@ const config = {
   pollIntervalMs: 1000,
   // How long Kafka may take to store a batch before it fails and its rows are retried.
   kafkaMessageTimeoutMs: 30_000,
+  // A delivery with no progress for this long past its longest legitimate wait is republished.
+  // It must cover the worker's HTTP timeout and normal queue backlogs, or healthy deliveries get
+  // extra messages (harmless, workers skip them, but wasted work).
+  staleDeliveryGraceMs: durationMsEnv("STALE_DELIVERY_GRACE_MS", 10 * 60_000),
+  staleDeliverySweepIntervalMs: durationMsEnv("STALE_DELIVERY_SWEEP_INTERVAL_MS", 30_000),
 };
 
 const logger = createLogger(config.logLevel);
@@ -30,6 +36,7 @@ pool.on("error", (error) => logger.error("idle database client error", { error: 
 
 const registry = createRegistry();
 outboxMetrics(registry, pool, logger);
+const staleDeliveriesRequeued = staleDeliveryCounter(registry);
 const metricsServer = await startMetricsServer(registry, config.metricsPort, logger);
 
 const connection = await amqp.connect(config.rabbitmqUrl);
@@ -73,6 +80,7 @@ logger.info("publisher started", {
   exchange: DELIVERIES_TOPOLOGY.exchange,
   resultsTopic: DELIVERY_RESULTS_TOPIC,
   batchSize: config.batchSize,
+  staleDeliveryGraceMs: config.staleDeliveryGraceMs,
   metricsPort: config.metricsPort,
 });
 const loop = { logger, batchSize: config.batchSize, pollIntervalMs: config.pollIntervalMs, signal: controller.signal };
@@ -86,6 +94,23 @@ await Promise.all([
     ...loop,
     name: "result outbox",
     runBatch: () => relayResults(pool, producer, { batchSize: config.batchSize }),
+  }),
+  runPollingLoop({
+    ...loop,
+    name: "stale delivery sweep",
+    pollIntervalMs: config.staleDeliverySweepIntervalMs,
+    runBatch: async () => {
+      const swept = await sweepStaleDeliveries(pool, {
+        now: new Date(),
+        graceMs: config.staleDeliveryGraceMs,
+        retryDelaysMs: DELIVERIES_TOPOLOGY.retries.map((tier) => tier.delayMs),
+        batchSize: config.batchSize,
+      });
+      // A warning each: the sweep repairs the delivery, but a lost message is worth looking into.
+      for (const stale of swept) logger.warn("stale delivery republished", { ...stale });
+      staleDeliveriesRequeued.inc(swept.length);
+      return swept.length;
+    },
   }),
 ]);
 await producer.disconnect();

@@ -20,6 +20,17 @@ export function portEnv(name: string, fallback: number): number {
   return port;
 }
 
+// A duration in whole milliseconds, greater than zero. Unset or empty means the fallback.
+export function durationMsEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const ms = Number(raw);
+  if (!Number.isSafeInteger(ms) || ms < 1) {
+    throw new Error(`${name} must be a whole number of milliseconds greater than 0, got "${raw}"`);
+  }
+  return ms;
+}
+
 // One of a fixed set of values, such as which implementation to use. Unset or empty means the fallback.
 export function choiceEnv<const T extends string>(name: string, choices: readonly T[], fallback: T): T {
   const raw = process.env[name];

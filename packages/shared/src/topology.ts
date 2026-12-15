@@ -41,6 +41,10 @@ export interface Topology {
 // Base waits between attempts: 6 attempts over about 2.5 hours.
 export const RETRY_DELAYS_MS = [10_000, 60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000];
 
+// The worker spreads each wait over ±20% of its base (see the worker's backoff.ts). The
+// publisher's stale delivery sweep needs the longest possible wait, so the value lives here.
+export const RETRY_JITTER = 0.2;
+
 export function deliveriesTopology(
   prefix: string,
   retryDelaysMs: number[],

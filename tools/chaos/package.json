@@ -1,0 +1,18 @@
+{
+  "name": "@event-dispatcher/chaos",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "chaos": "node --env-file-if-exists=../../.env src/main.ts"
+  },
+  "dependencies": {
+    "@event-dispatcher/shared": "*",
+    "amqplib": "^2.4.3",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
+  }
+}

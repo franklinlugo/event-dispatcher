@@ -9,7 +9,8 @@
   },
   "workspaces": [
     "apps/*",
-    "packages/*"
+    "packages/*",
+    "tools/*"
   ],
   "scripts": {
     "infra:up": "docker compose up -d --wait",
@@ -22,6 +23,7 @@
     "dev:metrics": "npm run dev -w @event-dispatcher/metrics",
     "dev:dashboard": "npm run dev -w @event-dispatcher/dashboard",
     "tenant:create": "npm run tenant:create -w @event-dispatcher/api --",
+    "chaos": "npm run chaos -w @event-dispatcher/chaos --",
     "test": "vitest run",
     "test:watch": "vitest"
   },

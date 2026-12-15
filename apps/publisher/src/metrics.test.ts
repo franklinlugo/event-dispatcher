@@ -3,7 +3,7 @@ import { Counter, Registry } from "prom-client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { testDatabaseUrl } from "@event-dispatcher/shared/db/test-database";
 import type { Logger, LogLevel } from "@event-dispatcher/shared/logger";
-import { outboxMetrics } from "./metrics.ts";
+import { outboxMetrics, staleDeliveryCounter } from "./metrics.ts";
 
 let pool: pg.Pool;
 
@@ -107,5 +107,17 @@ describe("outbox metrics", () => {
     expect(text).not.toContain("outbox_pending_rows{");
     expect(text).not.toContain("outbox_oldest_pending_age_seconds{");
     expect(entries).toContainEqual({ level: "warn", msg: "reading the outbox backlog for metrics failed" });
+  });
+});
+
+describe("stale delivery metric", () => {
+  it("starts at 0 and counts every delivery the sweep republished", async () => {
+    const registry = new Registry();
+    const requeued = staleDeliveryCounter(registry);
+    expect(await metricValue(registry, "stale_deliveries_requeued_total")).toBe(0);
+
+    requeued.inc(3);
+
+    expect(await metricValue(registry, "stale_deliveries_requeued_total")).toBe(3);
   });
 });
